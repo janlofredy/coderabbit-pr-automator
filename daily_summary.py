@@ -144,10 +144,14 @@ def generate_daily_summary(
             "stack_position": pr.get("stack_position", 1),
             "stack_total": pr.get("stack_total", 1),
             "stack_parent_number": pr.get("stack_parent_number"),
+            "stack_unready_ancestor_number": pr.get("stack_unready_ancestor_number"),
             "stack_parent_title": pr.get("stack_parent_title", ""),
             "stack_children_numbers": pr.get("stack_children_numbers", []),
             "stack_label": pr.get("stack_label", ""),
             "stack_block_reason": pr.get("stack_block_reason", ""),
+            "stack_mergeable_to": pr.get("stack_mergeable_to", 0),
+            "can_be_stack_merged": bool(pr.get("can_be_stack_merged", False)),
+            "stack_mergeable_label": pr.get("stack_mergeable_label", ""),
             "report_file": pr.get("report_file", ""),
             "is_own_pr": bool(pr.get("is_own_pr", False)),
             "has_other_changes_requested": bool(pr.get("has_other_changes_requested", False)),
@@ -239,7 +243,8 @@ def generate_daily_summary(
             changers_str = f" by {', '.join(other_changers)}" if other_changers else ""
             reasons.append(f"Changes requested{changers_str}")
         elif pr.get("summary_status") == "Needs Work" and pr.get("is_stack_blocked"):
-            reasons.append(f"Blocked by upstream PR #{pr.get('stack_parent_number')}")
+            unready_num = pr.get("stack_unready_ancestor_number") or pr.get("stack_parent_number")
+            reasons.append(f"Blocked by upstream PR #{unready_num}")
         elif pr.get("summary_status") == "Needs Work":
             reasons.append("Review feedback requires attention")
         if pr.get("status_badge") in ("RATE_LIMITED", "ERROR"):
@@ -372,6 +377,8 @@ def format_markdown_open_prs(open_prs: List[Dict[str, Any]]) -> str:
                     stack_note = f" <br><sub>📚 Stack 1/{p.get('stack_total', 1)} (Root)</sub>"
                 else:
                     stack_note = f" <br><sub>📚 Stack {p.get('stack_position', 1)}/{p.get('stack_total', 1)} (on #{p.get('stack_parent_number')})</sub>"
+                if p.get("stack_mergeable_to", 0) > 0:
+                    stack_note += f" <br><sub>🥞 Can be stacked merged to {p.get('stack_mergeable_to')}/{p.get('stack_total', 1)} stack</sub>"
                 title = f"{title}{stack_note}"
             lines.append(f"| {key}: {title} | `{repo}` | {author} | {created} | {updated} | {st_formatted} |")
         lines.append("")
@@ -569,6 +576,8 @@ def format_html_summary(summary_data: Dict[str, Any]) -> str:
                 stack_badge_html = f'<div style="margin-top: 0.25rem;"><span class="badge badge-purple" style="font-size: 0.68rem;">📚 Stack 1/{esc(p.get("stack_total"))} (Root)</span></div>'
             else:
                 stack_badge_html = f'<div style="margin-top: 0.25rem;"><span class="badge badge-purple" style="font-size: 0.68rem;">📚 Stack {esc(p.get("stack_position"))}/{esc(p.get("stack_total"))} (on #{esc(p.get("stack_parent_number"))})</span></div>'
+            if p.get("stack_mergeable_to", 0) > 0:
+                stack_badge_html += f'<div style="margin-top: 0.2rem;"><span class="badge badge-green" style="font-size: 0.68rem;">🥞 Can be stacked merged to {esc(p.get("stack_mergeable_to"))}/{esc(p.get("stack_total"))} stack</span></div>'
 
         open_rows += f"""
         <tr>

@@ -2176,6 +2176,9 @@
                     } else {
                         pills.push(`<span class="badge badge-purple" title="Stacked on #${pr.stack_parent_number}">📚 Stack ${pr.stack_position || 2}/${pr.stack_total || 2} (on #${pr.stack_parent_number})</span>`);
                     }
+                    if (pr.stack_mergeable_to > 0) {
+                        pills.push(`<span class="badge badge-green" title="Contiguous mergeable stack: PRs 1 to ${pr.stack_mergeable_to} of ${pr.stack_total} are ready to merge">🥞 Can be stacked merged to ${pr.stack_mergeable_to}/${pr.stack_total} stack</span>`);
+                    }
                 }
 
                 const baseBranchUpper = (pr.base_ref || '').trim().toUpperCase();
@@ -2186,12 +2189,12 @@
                         ${pr.ready_to_merge ? `
                         <div class="ready-to-merge-banner">
                             <span class="rtm-title">🚀 READY TO MERGE</span>
-                            <span class="rtm-sub">${pr.total_approvals || 2}+ Approvals • Checks Passed${pr.is_stack_root ? ` • Stack 1 of ${pr.stack_total} (Blocks #${(pr.stack_children_numbers || []).join(', #')})` : ''}</span>
+                            <span class="rtm-sub">${pr.total_approvals || 2}+ Approvals • Checks Passed${pr.is_stacked && pr.stack_mergeable_to > 0 ? ` • Can be stacked merged to ${pr.stack_mergeable_to}/${pr.stack_total} stack` : (pr.is_stack_root ? ` • Stack 1 of ${pr.stack_total}` : '')}</span>
                         </div>
                         ` : pr.is_stack_blocked ? `
                         <div class="ready-to-merge-banner" style="background: linear-gradient(135deg, rgba(168, 85, 247, 0.15) 0%, rgba(99, 102, 241, 0.15) 100%); border-color: rgba(168, 85, 247, 0.4);">
-                            <span class="rtm-title" style="color: #c084fc;">📚 BLOCKED BY STACK PARENT #${pr.stack_parent_number}</span>
-                            <span class="rtm-sub" style="color: #e9d5ff;">${pr.local_ready_to_merge ? 'Approved locally • ' : ''}Waiting for parent PR #${pr.stack_parent_number} to merge first</span>
+                            <span class="rtm-title" style="color: #c084fc;">📚 BLOCKED BY STACK PARENT #${pr.stack_unready_ancestor_number || pr.stack_parent_number}</span>
+                            <span class="rtm-sub" style="color: #e9d5ff;">${pr.local_ready_to_merge ? 'Approved locally • ' : ''}${escapeHtml(pr.stack_block_reason || `Waiting for parent PR #${pr.stack_parent_number} to merge first`)}${pr.stack_mergeable_to > 0 ? ` • Can be stacked merged to ${pr.stack_mergeable_to}/${pr.stack_total} stack` : ''}</span>
                         </div>
                         ` : ''}
                         <div class="pr-card-header">
@@ -3827,6 +3830,9 @@
                                             stackBadgeHtml = `<div style="margin-top: 0.25rem;"><span class="badge badge-purple" style="font-size: 0.68rem;" title="Stack Root: Blocks #${(p.stack_children_numbers || []).join(', #')}">📚 Stack 1/${p.stack_total || 1} (Root)</span></div>`;
                                         } else {
                                             stackBadgeHtml = `<div style="margin-top: 0.25rem;"><span class="badge badge-purple" style="font-size: 0.68rem;" title="Blocked by stack parent #${p.stack_parent_number}">📚 Stack ${p.stack_position || 2}/${p.stack_total || 2} (on #${p.stack_parent_number})</span></div>`;
+                                        }
+                                        if (p.stack_mergeable_to > 0) {
+                                            stackBadgeHtml += `<div style="margin-top: 0.2rem;"><span class="badge badge-green" style="font-size: 0.68rem;" title="Contiguous mergeable stack: PRs 1 to ${p.stack_mergeable_to} of ${p.stack_total} ready">🥞 Can be stacked merged to ${p.stack_mergeable_to}/${p.stack_total || 1} stack</span></div>`;
                                         }
                                     }
                                     return `

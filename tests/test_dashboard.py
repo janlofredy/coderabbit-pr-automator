@@ -947,15 +947,19 @@ class TestDashboardBackend(unittest.TestCase):
         self.assertTrue(p10["is_stack_root"])
         self.assertFalse(p10["is_stack_blocked"])
         self.assertTrue(p10["ready_to_merge"])
+        self.assertEqual(p10["stack_mergeable_to"], 2)
+        self.assertEqual(p10["stack_mergeable_label"], "Can be stacked merged to 2/2 stack")
 
-        # Child PR 11: Stacked on #10, blocked from ready_to_merge
+        # Child PR 11: Stacked on #10, also ready in sequence!
         self.assertTrue(p11["is_stacked"])
         self.assertFalse(p11["is_stack_root"])
-        self.assertTrue(p11["is_stack_blocked"])
+        self.assertFalse(p11["is_stack_blocked"])
         self.assertEqual(p11["stack_parent_number"], 10)
         self.assertTrue(p11["local_ready_to_merge"])
-        self.assertFalse(p11["ready_to_merge"])
-        self.assertTrue(p11["ready_to_merge_blocked_by_stack"])
+        self.assertTrue(p11["ready_to_merge"])
+        self.assertFalse(p11["ready_to_merge_blocked_by_stack"])
+        self.assertEqual(p11["stack_mergeable_to"], 2)
+        self.assertEqual(p11["stack_mergeable_label"], "Can be stacked merged to 2/2 stack")
 
     def test_author_text_approval_detection(self):
         """Verify author in-text approval (LGTM, approved, etc.) counts as approval."""

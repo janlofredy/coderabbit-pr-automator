@@ -28,8 +28,15 @@ class TestPrStacks(unittest.TestCase):
         self.assertTrue(pr["ready_to_merge"])
         self.assertEqual(pr["stack_position"], 1)
         self.assertEqual(pr["stack_total"], 1)
+        self.assertEqual(pr["stack_mergeable_to"], 0)
+        self.assertFalse(pr["can_be_stack_merged"])
+        self.assertEqual(pr["stack_mergeable_label"], "")
 
-    def test_linear_stack_hierarchy_and_blocking(self):
+    def test_linear_stack_sequence_1_and_2_ready_3_unready(self):
+        """
+        In a 3-part stack, if 1 and 2 are ready to merge they should both be green (ready_to_merge=True),
+        and PR 3 is not ready. All PRs in the stack show 'Can be stacked merged to 2/3 stack'.
+        """
         prs = [
             {
                 "pr_key": "owner/repo#1",
@@ -47,7 +54,7 @@ class TestPrStacks(unittest.TestCase):
                 "title": "Part 2 (Middle)",
                 "base_ref": "feat-1",
                 "head_ref": "feat-2",
-                "ready_to_merge": True  # Approvals passed locally, but should be blocked by stack!
+                "ready_to_merge": True
             },
             {
                 "pr_key": "owner/repo#3",
@@ -56,7 +63,7 @@ class TestPrStacks(unittest.TestCase):
                 "title": "Part 3 (Leaf)",
                 "base_ref": "feat-2",
                 "head_ref": "feat-3",
-                "ready_to_merge": True  # Approvals passed locally, but should be blocked by stack!
+                "ready_to_merge": False  # Not approved locally yet
             }
         ]
 
@@ -67,37 +74,201 @@ class TestPrStacks(unittest.TestCase):
         p2 = next(p for p in result if p["number"] == 2)
         p3 = next(p for p in result if p["number"] == 3)
 
-        # PR 1 is the Root
+        # PR 1 is the Root - Ready to merge (Green)
         self.assertTrue(p1["is_stacked"])
         self.assertTrue(p1["is_stack_root"])
         self.assertFalse(p1["is_stack_blocked"])
         self.assertEqual(p1["stack_position"], 1)
         self.assertEqual(p1["stack_total"], 3)
         self.assertEqual(p1["stack_children_numbers"], [2])
-        self.assertTrue(p1["ready_to_merge"])  # Root is ready to merge!
+        self.assertTrue(p1["ready_to_merge"])
+        self.assertEqual(p1["stack_mergeable_to"], 2)
+        self.assertTrue(p1["can_be_stack_merged"])
+        self.assertEqual(p1["stack_mergeable_label"], "Can be stacked merged to 2/3 stack")
 
-        # PR 2 is Middle
+        # PR 2 is in sequence and ready - also Ready to merge (Green)!
         self.assertTrue(p2["is_stacked"])
         self.assertFalse(p2["is_stack_root"])
-        self.assertTrue(p2["is_stack_blocked"])  # Blocked by #1!
+        self.assertFalse(p2["is_stack_blocked"])
         self.assertEqual(p2["stack_parent_number"], 1)
         self.assertEqual(p2["stack_position"], 2)
         self.assertEqual(p2["stack_total"], 3)
         self.assertEqual(p2["stack_children_numbers"], [3])
         self.assertTrue(p2["local_ready_to_merge"])
-        self.assertFalse(p2["ready_to_merge"])  # Smarter check: BLOCKED by stack!
-        self.assertTrue(p2["ready_to_merge_blocked_by_stack"])
-        self.assertIn("#1", p2["stack_block_reason"])
+        self.assertTrue(p2["ready_to_merge"])
+        self.assertFalse(p2["ready_to_merge_blocked_by_stack"])
+        self.assertEqual(p2["stack_mergeable_to"], 2)
+        self.assertTrue(p2["can_be_stack_merged"])
+        self.assertEqual(p2["stack_mergeable_label"], "Can be stacked merged to 2/3 stack")
 
-        # PR 3 is Leaf
+        # PR 3 is Leaf - not ready locally, so not ready to merge
         self.assertTrue(p3["is_stacked"])
         self.assertFalse(p3["is_stack_root"])
-        self.assertTrue(p3["is_stack_blocked"])  # Blocked by #2!
+        self.assertFalse(p3["is_stack_blocked"])  # Not blocked by parents because parents 1 and 2 are ready!
         self.assertEqual(p3["stack_parent_number"], 2)
         self.assertEqual(p3["stack_position"], 3)
         self.assertEqual(p3["stack_total"], 3)
         self.assertEqual(p3["stack_children_numbers"], [])
-        self.assertFalse(p3["ready_to_merge"])  # Smarter check: BLOCKED by stack!
+        self.assertFalse(p3["ready_to_merge"])
+        # Indicator shows PR 1 and 2 can be stacked merged!
+        self.assertEqual(p3["stack_mergeable_to"], 2)
+        self.assertTrue(p3["can_be_stack_merged"])
+        self.assertEqual(p3["stack_mergeable_label"], "Can be stacked merged to 2/3 stack")
+
+    def test_linear_stack_sequence_2_and_3_ready_but_1_unready_keeps_blocked(self):
+        """
+        If 3 and 2 are ready but 1 isn't, keep 2 and 3 blocked!
+        """
+        prs = [
+            {
+                "pr_key": "owner/repo#1",
+                "repo": "owner/repo",
+                "number": 1,
+                "title": "Part 1 (Root - Unready)",
+                "base_ref": "main",
+                "head_ref": "feat-1",
+                "ready_to_merge": False  # Blocked / changes requested / failing CI
+            },
+            {
+                "pr_key": "owner/repo#2",
+                "repo": "owner/repo",
+                "number": 2,
+                "title": "Part 2 (Middle - Approved)",
+                "base_ref": "feat-1",
+                "head_ref": "feat-2",
+                "ready_to_merge": True
+            },
+            {
+                "pr_key": "owner/repo#3",
+                "repo": "owner/repo",
+                "number": 3,
+                "title": "Part 3 (Leaf - Approved)",
+                "base_ref": "feat-2",
+                "head_ref": "feat-3",
+                "ready_to_merge": True
+            }
+        ]
+
+        result = identify_pr_stacks(prs)
+        p1 = next(p for p in result if p["number"] == 1)
+        p2 = next(p for p in result if p["number"] == 2)
+        p3 = next(p for p in result if p["number"] == 3)
+
+        # PR 1 is Root and unready
+        self.assertFalse(p1["ready_to_merge"])
+        self.assertEqual(p1["stack_mergeable_to"], 0)
+        self.assertFalse(p1["can_be_stack_merged"])
+
+        # PR 2 is blocked by upstream PR 1
+        self.assertTrue(p2["is_stack_blocked"])
+        self.assertFalse(p2["ready_to_merge"])
+        self.assertTrue(p2["ready_to_merge_blocked_by_stack"])
+        self.assertIn("#1", p2["stack_block_reason"])
+        self.assertEqual(p2["stack_mergeable_to"], 0)
+
+        # PR 3 is blocked because upstream sequence is broken by PR 1
+        self.assertTrue(p3["is_stack_blocked"])
+        self.assertFalse(p3["ready_to_merge"])
+        self.assertTrue(p3["ready_to_merge_blocked_by_stack"])
+        self.assertIn("#1", p3["stack_block_reason"])
+        self.assertEqual(p3["stack_mergeable_to"], 0)
+
+    def test_linear_stack_sequence_all_three_ready(self):
+        """
+        If all 3 PRs in sequence are ready, all 3 are green and show 'Can be stacked merged to 3/3 stack'.
+        """
+        prs = [
+            {
+                "pr_key": "owner/repo#1",
+                "repo": "owner/repo",
+                "number": 1,
+                "base_ref": "main",
+                "head_ref": "feat-1",
+                "ready_to_merge": True
+            },
+            {
+                "pr_key": "owner/repo#2",
+                "repo": "owner/repo",
+                "number": 2,
+                "base_ref": "feat-1",
+                "head_ref": "feat-2",
+                "ready_to_merge": True
+            },
+            {
+                "pr_key": "owner/repo#3",
+                "repo": "owner/repo",
+                "number": 3,
+                "base_ref": "feat-2",
+                "head_ref": "feat-3",
+                "ready_to_merge": True
+            }
+        ]
+
+        result = identify_pr_stacks(prs)
+        p1 = next(p for p in result if p["number"] == 1)
+        p2 = next(p for p in result if p["number"] == 2)
+        p3 = next(p for p in result if p["number"] == 3)
+
+        self.assertTrue(p1["ready_to_merge"])
+        self.assertTrue(p2["ready_to_merge"])
+        self.assertTrue(p3["ready_to_merge"])
+
+        self.assertEqual(p1["stack_mergeable_to"], 3)
+        self.assertEqual(p2["stack_mergeable_to"], 3)
+        self.assertEqual(p3["stack_mergeable_to"], 3)
+
+        self.assertEqual(p1["stack_mergeable_label"], "Can be stacked merged to 3/3 stack")
+        self.assertEqual(p2["stack_mergeable_label"], "Can be stacked merged to 3/3 stack")
+        self.assertEqual(p3["stack_mergeable_label"], "Can be stacked merged to 3/3 stack")
+
+    def test_linear_stack_sequence_broken_middle(self):
+        """
+        If 1 is ready, 2 is unready, and 3 is ready:
+        1 is green (ready), 2 is unready, 3 is blocked by 2.
+        Indicator shows 'Can be stacked merged to 1/3 stack'.
+        """
+        prs = [
+            {
+                "pr_key": "owner/repo#1",
+                "repo": "owner/repo",
+                "number": 1,
+                "base_ref": "main",
+                "head_ref": "feat-1",
+                "ready_to_merge": True
+            },
+            {
+                "pr_key": "owner/repo#2",
+                "repo": "owner/repo",
+                "number": 2,
+                "base_ref": "feat-1",
+                "head_ref": "feat-2",
+                "ready_to_merge": False
+            },
+            {
+                "pr_key": "owner/repo#3",
+                "repo": "owner/repo",
+                "number": 3,
+                "base_ref": "feat-2",
+                "head_ref": "feat-3",
+                "ready_to_merge": True
+            }
+        ]
+
+        result = identify_pr_stacks(prs)
+        p1 = next(p for p in result if p["number"] == 1)
+        p2 = next(p for p in result if p["number"] == 2)
+        p3 = next(p for p in result if p["number"] == 3)
+
+        self.assertTrue(p1["ready_to_merge"])
+        self.assertFalse(p2["ready_to_merge"])
+        self.assertFalse(p3["ready_to_merge"])
+        self.assertTrue(p3["is_stack_blocked"])
+        self.assertIn("#2", p3["stack_block_reason"])
+
+        self.assertEqual(p1["stack_mergeable_to"], 1)
+        self.assertEqual(p2["stack_mergeable_to"], 1)
+        self.assertEqual(p3["stack_mergeable_to"], 1)
+        self.assertEqual(p1["stack_mergeable_label"], "Can be stacked merged to 1/3 stack")
 
     def test_unblocking_when_parent_pr_is_merged(self):
         # PR #1 was merged, so only PR #2 and PR #3 remain in open PRs
@@ -109,7 +280,7 @@ class TestPrStacks(unittest.TestCase):
                 "title": "Part 2",
                 "base_ref": "feat-1",
                 "head_ref": "feat-2",
-                "ready_to_merge": True
+                "ready_to_merge": False  # PR 2 is root now, but not ready
             },
             {
                 "pr_key": "owner/repo#3",
@@ -126,12 +297,12 @@ class TestPrStacks(unittest.TestCase):
         p2 = next(p for p in result if p["number"] == 2)
         p3 = next(p for p in result if p["number"] == 3)
 
-        # PR #2 has no open parent in the repository, so it is now root and unblocked!
+        # PR #2 has no open parent in the repository, so it is now root
         self.assertTrue(p2["is_stack_root"])
         self.assertFalse(p2["is_stack_blocked"])
-        self.assertTrue(p2["ready_to_merge"])
+        self.assertFalse(p2["ready_to_merge"])
 
-        # PR #3 is still blocked by PR #2
+        # PR #3 is blocked by unready parent PR #2
         self.assertTrue(p3["is_stack_blocked"])
         self.assertFalse(p3["ready_to_merge"])
 
@@ -159,7 +330,7 @@ class TestPrStacks(unittest.TestCase):
                 "number": 12,
                 "base_ref": "feat-base",
                 "head_ref": "feat-branch-b",
-                "ready_to_merge": True
+                "ready_to_merge": False  # Branch B is not ready
             }
         ]
 
@@ -171,9 +342,9 @@ class TestPrStacks(unittest.TestCase):
         self.assertEqual(sorted(p10["stack_children_numbers"]), [11, 12])
         self.assertTrue(p10["ready_to_merge"])
         self.assertEqual(p11["stack_parent_number"], 10)
-        self.assertFalse(p11["ready_to_merge"])
+        self.assertTrue(p11["ready_to_merge"])  # Branch A is ready in sequence!
         self.assertEqual(p12["stack_parent_number"], 10)
-        self.assertFalse(p12["ready_to_merge"])
+        self.assertFalse(p12["ready_to_merge"])  # Branch B is not locally ready
 
     def test_cross_repo_isolation(self):
         prs = [
@@ -238,7 +409,7 @@ class TestPrStacks(unittest.TestCase):
                 "number": 10,
                 "base_ref": "main",
                 "head_ref": "feat-1",
-                "ready_to_merge": True
+                "ready_to_merge": False  # Root not ready
             },
             {
                 "pr_key": "owner/repo#11",
@@ -278,6 +449,19 @@ class TestPrStacks(unittest.TestCase):
         }
         st_root = compute_pr_summary_status(root_pr)
         self.assertEqual(st_root, "Ready to Merge")
+
+        # An unblocked sequence child PR (both 1 and 2 ready) should resolve to "Ready to Merge"
+        sequence_child_pr = {
+            "status_badge": "APPROVED_BY_YOU",
+            "ready_to_merge": True,
+            "is_stack_blocked": False,
+            "is_stack_child": True,
+            "stack_position": 2,
+            "stack_total": 3,
+            "stack_mergeable_to": 2
+        }
+        st_child = compute_pr_summary_status(sequence_child_pr)
+        self.assertEqual(st_child, "Ready to Merge")
 
 
 if __name__ == "__main__":

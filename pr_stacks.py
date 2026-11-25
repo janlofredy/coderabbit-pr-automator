@@ -110,7 +110,15 @@ def identify_pr_stacks(pull_requests: List[Dict[str, Any]]) -> List[Dict[str, An
                     parent_of[child_num] = p_num
                     children_of.setdefault(p_num, []).append(child_num)
 
-        # Annotate each PR in this repo
+        # Ensure local_ready_to_merge is populated on all PRs before checking sequence
+        for pr in pr_list:
+            local_ready = bool(pr.get("ready_to_merge", False) or pr.get("local_ready_to_merge", False))
+            pr["local_ready_to_merge"] = local_ready
+
+        ancestors_map: Dict[int, List[int]] = {}
+        descendants_map: Dict[int, List[int]] = {}
+
+        # Pass 1: Trace hierarchy and sequence readiness from root
         for pr in pr_list:
             num = pr.get("number")
             if num is None:
@@ -141,10 +149,12 @@ def identify_pr_stacks(pull_requests: List[Dict[str, Any]]) -> List[Dict[str, An
                         visited_descendants.add(next_c)
                         queue.append(next_c)
 
+            ancestors_map[num] = ancestors
+            descendants_map[num] = descendants
+
             is_stacked = bool(ancestors or descendants)
             is_stack_root = bool(not ancestors and descendants)
             is_stack_child = bool(ancestors)
-            is_stack_blocked = bool(ancestors) # Parent PR is open in this repo
 
             direct_children = children_of.get(num, [])
             direct_parent_num = ancestors[0] if ancestors else None
@@ -153,14 +163,37 @@ def identify_pr_stacks(pull_requests: List[Dict[str, Any]]) -> List[Dict[str, An
             stack_pos = len(ancestors) + 1
             stack_tot = len(ancestors) + 1 + len(descendants)
 
-            if is_stacked:
-                if is_stack_root:
-                    child_str = ", #".join(str(c) for c in direct_children)
-                    stack_label = f"Stack: 1 of {stack_tot} (Root • Blocks #{child_str})"
+            local_ready = pr["local_ready_to_merge"]
+
+            # Sequence readiness: check if all ancestors from root down to direct parent are ready
+            unready_ancestor: Optional[int] = None
+            if ancestors:
+                for a in reversed(ancestors):
+                    a_pr = number_map.get(a)
+                    if not a_pr or not a_pr.get("local_ready_to_merge", False):
+                        unready_ancestor = a
+                        break
+
+            if is_stacked and unready_ancestor is not None:
+                # Blocked by an unready upstream PR in the sequence
+                is_stack_blocked = True
+                ready_to_merge = False
+                ready_to_merge_blocked_by_stack = True
+                if local_ready:
+                    stack_block_reason = f"Waiting for upstream PR #{unready_ancestor} to be ready to merge first"
                 else:
-                    stack_label = f"Stack: {stack_pos} of {stack_tot} (Blocked by #{direct_parent_num})"
+                    stack_block_reason = f"Blocked by upstream PR #{unready_ancestor}"
+            elif is_stacked:
+                # All ancestors (if any) are ready to merge!
+                is_stack_blocked = False
+                ready_to_merge_blocked_by_stack = False
+                ready_to_merge = local_ready
+                stack_block_reason = ""
             else:
-                stack_label = ""
+                is_stack_blocked = False
+                ready_to_merge_blocked_by_stack = False
+                ready_to_merge = local_ready
+                stack_block_reason = ""
 
             pr["is_stacked"] = is_stacked
             pr["is_stack_root"] = is_stack_root
@@ -169,25 +202,64 @@ def identify_pr_stacks(pull_requests: List[Dict[str, Any]]) -> List[Dict[str, An
             pr["stack_position"] = stack_pos if is_stacked else 1
             pr["stack_total"] = stack_tot if is_stacked else 1
             pr["stack_parent_number"] = direct_parent_num
+            pr["stack_unready_ancestor_number"] = unready_ancestor
             pr["stack_parent_title"] = direct_parent_pr.get("title", "") if direct_parent_pr else ""
             pr["stack_children_numbers"] = direct_children
-            pr["stack_label"] = stack_label
+            pr["ready_to_merge"] = ready_to_merge
+            pr["ready_to_merge_blocked_by_stack"] = ready_to_merge_blocked_by_stack
+            pr["stack_block_reason"] = stack_block_reason
 
-            # Smart Ready to Merge Resolution
-            local_ready = bool(pr.get("ready_to_merge", False) or pr.get("local_ready_to_merge", False))
-            pr["local_ready_to_merge"] = local_ready
+        # Pass 2: Calculate stack mergeable depth and labels for each PR
+        for pr in pr_list:
+            num = pr.get("number")
+            if num is None:
+                continue
+            num = int(num)
 
-            if is_stack_blocked:
-                # Blocked from merging because an open parent PR in the stack must merge first
-                pr["ready_to_merge"] = False
-                pr["ready_to_merge_blocked_by_stack"] = True
-                if local_ready:
-                    pr["stack_block_reason"] = f"Waiting for stack parent PR #{direct_parent_num} to merge first"
+            if pr.get("is_stacked"):
+                ancestors = ancestors_map.get(num, [])
+                descendants = descendants_map.get(num, [])
+                stack_tot = pr.get("stack_total", 1)
+                stack_pos = pr.get("stack_position", 1)
+
+                # Lineage includes all ancestors, current PR, and descendants
+                lineage_nums = set(ancestors) | {num} | set(descendants)
+                ready_positions = [
+                    number_map[n].get("stack_position", 1)
+                    for n in lineage_nums
+                    if n in number_map and number_map[n].get("ready_to_merge", False)
+                ]
+                stack_mergeable_to = max(ready_positions) if ready_positions else 0
+                can_be_stack_merged = (stack_mergeable_to > 0)
+
+                if can_be_stack_merged:
+                    stack_mergeable_label = f"Can be stacked merged to {stack_mergeable_to}/{stack_tot} stack"
                 else:
-                    pr["stack_block_reason"] = f"Blocked by stack parent PR #{direct_parent_num}"
+                    stack_mergeable_label = f"Stack merge blocked (0/{stack_tot} ready)"
+
+                if pr.get("is_stack_root"):
+                    direct_children = children_of.get(num, [])
+                    if direct_children:
+                        child_str = ", #".join(str(c) for c in direct_children)
+                        stack_label = f"Stack: 1 of {stack_tot} (Root • Blocks #{child_str})"
+                    else:
+                        stack_label = f"Stack: 1 of {stack_tot} (Root)"
+                else:
+                    if pr.get("is_stack_blocked"):
+                        unready_num = pr.get("stack_unready_ancestor_number") or pr.get("stack_parent_number")
+                        stack_label = f"Stack: {stack_pos} of {stack_tot} (Blocked by #{unready_num})"
+                    else:
+                        parent_num = pr.get("stack_parent_number")
+                        stack_label = f"Stack: {stack_pos} of {stack_tot} (on #{parent_num})"
             else:
-                pr["ready_to_merge"] = local_ready
-                pr["ready_to_merge_blocked_by_stack"] = False
-                pr["stack_block_reason"] = ""
+                stack_mergeable_to = 0
+                can_be_stack_merged = False
+                stack_mergeable_label = ""
+                stack_label = ""
+
+            pr["stack_mergeable_to"] = stack_mergeable_to
+            pr["can_be_stack_merged"] = can_be_stack_merged
+            pr["stack_mergeable_label"] = stack_mergeable_label
+            pr["stack_label"] = stack_label
 
     return pull_requests
