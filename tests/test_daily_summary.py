@@ -321,6 +321,10 @@ class TestDailySummaryEngine(unittest.TestCase):
             "Needs Work"
         )
 
+        # Draft
+        self.assertEqual(compute_pr_summary_status({"is_draft": True}), "Draft")
+        self.assertEqual(compute_pr_summary_status({"draft": True}), "Draft")
+
         # 4. Ready to Merge - ONLY when ready_to_merge is True
         self.assertEqual(compute_pr_summary_status({"ready_to_merge": True}), "Ready to Merge")
         self.assertEqual(compute_pr_summary_status({"ready_to_merge": True, "status_badge": "APPROVED_BY_YOU"}), "Ready to Merge")
@@ -652,6 +656,38 @@ class TestDailySummaryEngine(unittest.TestCase):
         item = summary["needs_attention"][0]
         self.assertEqual(item["summary_status"], "Needs Work")
         self.assertTrue(any("senior_dev" in r for r in item["reasons"]))
+
+    def test_daily_summary_draft_prs(self):
+        """Verify draft pull requests are tagged with Draft summary status and counted."""
+        annotated_status = {
+            "repositories": [{"full_name": "owner/repo", "enabled": True}],
+            "pull_requests": [
+                {
+                    "pr_key": "owner/repo#55",
+                    "repo": "owner/repo",
+                    "number": 55,
+                    "title": "WIP Feature",
+                    "author": "dev2",
+                    "html_url": "https://github.com/owner/repo/pull/55",
+                    "created_at": "2026-11-09T10:00:00Z",
+                    "updated_at": "2026-11-09T12:00:00Z",
+                    "is_draft": True,
+                    "ready_to_merge": False,
+                }
+            ]
+        }
+        self.gh_client.list_recently_merged_prs.return_value = []
+        summary = generate_daily_summary(
+            annotated_status=annotated_status,
+            github_client=self.gh_client,
+            state_manager=self.state_mgr,
+            hours=24
+        )
+        self.assertEqual(summary["metrics"]["draft_prs_count"], 1)
+        pr_item = summary["open_prs"][0]
+        self.assertTrue(pr_item["is_draft"])
+        self.assertEqual(pr_item["summary_status"], "Draft")
+        self.assertFalse(pr_item["ready_to_merge"])
 
 
 if __name__ == "__main__":

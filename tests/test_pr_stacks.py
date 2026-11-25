@@ -463,6 +463,43 @@ class TestPrStacks(unittest.TestCase):
         st_child = compute_pr_summary_status(sequence_child_pr)
         self.assertEqual(st_child, "Ready to Merge")
 
+    def test_draft_pr_in_stack_blocks_merging(self):
+        """
+        If a PR in a stack is in draft, it cannot be merged, and downstream PRs are blocked.
+        """
+        prs = [
+            {
+                "pr_key": "owner/repo#1",
+                "repo": "owner/repo",
+                "number": 1,
+                "base_ref": "main",
+                "head_ref": "feat-1",
+                "is_draft": True,
+                "ready_to_merge": True  # Even if approvals exist locally, draft prevents ready_to_merge
+            },
+            {
+                "pr_key": "owner/repo#2",
+                "repo": "owner/repo",
+                "number": 2,
+                "base_ref": "feat-1",
+                "head_ref": "feat-2",
+                "is_draft": False,
+                "ready_to_merge": True
+            }
+        ]
+        result = identify_pr_stacks(prs)
+        p1 = next(p for p in result if p["number"] == 1)
+        p2 = next(p for p in result if p["number"] == 2)
+
+        self.assertTrue(p1["is_draft"])
+        self.assertFalse(p1["ready_to_merge"])
+        self.assertFalse(p1["local_ready_to_merge"])
+
+        # PR 2 is blocked because upstream PR 1 is in draft / not mergeable
+        self.assertFalse(p2["is_draft"])
+        self.assertTrue(p2["is_stack_blocked"])
+        self.assertFalse(p2["ready_to_merge"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,7 +112,9 @@ def identify_pr_stacks(pull_requests: List[Dict[str, Any]]) -> List[Dict[str, An
 
         # Ensure local_ready_to_merge is populated on all PRs before checking sequence
         for pr in pr_list:
-            local_ready = bool(pr.get("ready_to_merge", False) or pr.get("local_ready_to_merge", False))
+            is_draft = bool(pr.get("is_draft", False) or pr.get("draft", False))
+            pr["is_draft"] = is_draft
+            local_ready = bool((pr.get("ready_to_merge", False) or pr.get("local_ready_to_merge", False)) and not is_draft)
             pr["local_ready_to_merge"] = local_ready
 
         ancestors_map: Dict[int, List[int]] = {}

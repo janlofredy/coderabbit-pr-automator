@@ -792,8 +792,8 @@
 
             // Breadcrumbs & Title
             document.getElementById('bc-repo').textContent = pr.repo || 'Repository';
-            document.getElementById('bc-pr').textContent = `#${pr.number || ''}`;
-            document.getElementById('pr-title').textContent = pr.title || `Pull Request #${pr.number}`;
+            document.getElementById('bc-pr').textContent = `#${pr.number || ''}` + (pr.is_draft ? ' (Draft)' : '');
+            document.getElementById('pr-title').innerHTML = `${escapeHtml(pr.title || `Pull Request #${pr.number}`)}${pr.is_draft ? ' <span class="badge badge-gray" style="font-size: 0.75rem; vertical-align: middle; margin-left: 0.4rem;" title="Draft pull request - work in progress">📝 Draft</span>' : ''}`;
             document.getElementById('pr-author').textContent = pr.author || 'Unknown';
             document.getElementById('pr-base').textContent = pr.base_ref || 'main';
             document.getElementById('pr-head').textContent = pr.head_ref || 'unknown';
@@ -891,6 +891,11 @@
             // 2. Author / Ownership
             if (pr.is_own_pr || pr.status_badge === 'OWN_PR') {
                 pills.push(`<span class="badge badge-purple">👤 Your PR (Author)</span>`);
+            }
+
+            // 2b. Draft Status
+            if (pr.is_draft) {
+                pills.push(`<span class="badge badge-gray" title="Draft pull request - work in progress">📝 Draft</span>`);
             }
 
             // 3. Approved by other reviewers

@@ -1693,6 +1693,37 @@ class TestDashboardBackend(unittest.TestCase):
         self.assertIn("reviewer1", summary["other_approved_by"])
         self.assertNotIn("reviewer1", summary["outdated_approvals_by"])
 
+    def test_draft_pr_annotated_status_and_not_ready_to_merge(self):
+        """Verify that draft PRs are identified with is_draft=True and not marked ready to merge."""
+        self.backend.repository_service._cached_prs = [
+            {
+                "pr_key": "owner/repo#99",
+                "repo": "owner/repo",
+                "number": 99,
+                "title": "Draft work in progress",
+                "author": "alice",
+                "is_draft": True,
+                "has_conflict": False,
+                "mergeable_state": "clean",
+                "checks_status": "PASSED",
+                "has_check_error": False,
+                "has_other_changes_requested": False,
+                "other_approved_by": ["reviewer1", "reviewer2"],
+                "has_user_auto_approved": True,
+            }
+        ]
+        status = self.backend.get_annotated_status()
+        pr = status["pull_requests"][0]
+        self.assertTrue(pr["is_draft"])
+        # Even with 2 approvals and clean checks, draft cannot be ready to merge
+        self.assertFalse(pr["ready_to_merge"])
+        self.assertFalse(pr["local_ready_to_merge"])
+
+        # Details endpoint also preserves is_draft
+        details = self.backend.get_pr_details("owner/repo#99")
+        self.assertIsNotNone(details)
+        self.assertTrue(details["pr"]["is_draft"])
+
 if __name__ == "__main__":
     unittest.main()
 

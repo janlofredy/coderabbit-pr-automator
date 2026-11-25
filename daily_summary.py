@@ -25,13 +25,17 @@ logger = logging.getLogger("daily_summary")
 
 def compute_pr_summary_status(pr: Dict[str, Any]) -> str:
     """
-    Computes one of the 5 standardized daily summary statuses:
+    Computes one of the standardized daily summary statuses:
+    - Draft
     - Merge Conflict
     - CI Failed
     - Needs Work
     - Ready to Merge
     - Not Reviewed
     """
+    if pr.get("is_draft") or pr.get("draft"):
+        return "Draft"
+
     has_conflict = bool(pr.get("has_conflict", False))
     mergeable_state = str(pr.get("mergeable_state") or "").lower()
     if has_conflict or mergeable_state in ("dirty", "conflicting"):
@@ -138,6 +142,7 @@ def generate_daily_summary(
             "checks_status": pr.get("checks_status"),
             "failed_checks": pr.get("failed_checks", []),
             "ready_to_merge": (summary_status == "Ready to Merge"),
+            "is_draft": bool(pr.get("is_draft", False) or pr.get("draft", False)),
             "is_stacked": bool(pr.get("is_stacked", False)),
             "is_stack_root": bool(pr.get("is_stack_root", False)),
             "is_stack_blocked": bool(pr.get("is_stack_blocked", False)),
@@ -306,6 +311,7 @@ def generate_daily_summary(
         "reviews_completed_24h": len(recent_reviews),
         "needs_attention_count": len(needs_attention),
         "ready_to_merge_count": sum(1 for p in open_prs if p.get("summary_status") == "Ready to Merge"),
+        "draft_prs_count": sum(1 for p in open_prs if p.get("is_draft") or p.get("summary_status") == "Draft"),
         "needs_work_count": sum(1 for p in open_prs if p.get("summary_status") == "Needs Work"),
         "ci_failed_count": sum(1 for p in open_prs if p.get("summary_status") == "CI Failed"),
         "conflict_count": sum(1 for p in open_prs if p.get("summary_status") == "Merge Conflict"),
@@ -332,6 +338,7 @@ def generate_daily_summary(
 
 STATUS_EMOJIS = {
     "Ready to Merge": "✅ Ready to Merge",
+    "Draft": "📝 Draft",
     "Needs Work": "💬 Needs Work",
     "CI Failed": "❌ CI Failed",
     "Merge Conflict": "⚠️ Merge Conflict",
@@ -372,6 +379,8 @@ def format_markdown_open_prs(open_prs: List[Dict[str, Any]]) -> str:
             updated = f"{p.get('updated_at_relative', '')} <br><sub>`{p.get('updated_at_friendly', '')}`</sub>"
             raw_st = p.get("summary_status") or p.get("status_label") or "Not Reviewed"
             st_formatted = STATUS_EMOJIS.get(raw_st, f"`{raw_st}`")
+            if p.get("is_draft"):
+                title = f"{title} <br><sub>📝 Draft</sub>"
             if p.get("is_stacked"):
                 if p.get("is_stack_root"):
                     stack_note = f" <br><sub>📚 Stack 1/{p.get('stack_total', 1)} (Root)</sub>"
@@ -560,6 +569,8 @@ def format_html_summary(summary_data: Dict[str, Any]) -> str:
             return '<span class="badge badge-green">✅ Ready to Merge</span>'
         elif st == "Needs Work":
             return '<span class="badge badge-yellow">💬 Needs Work</span>'
+        elif st == "Draft":
+            return '<span class="badge badge-gray">📝 Draft</span>'
         elif st == "CI Failed":
             return '<span class="badge badge-red">❌ CI Failed</span>'
         elif st == "Merge Conflict":
@@ -570,6 +581,7 @@ def format_html_summary(summary_data: Dict[str, Any]) -> str:
     # Open PRs Rows
     open_rows = ""
     for p in open_prs:
+        draft_badge_html = '<div style="margin-top: 0.25rem;"><span class="badge badge-gray" style="font-size: 0.68rem;">📝 Draft</span></div>' if p.get("is_draft") else ""
         stack_badge_html = ""
         if p.get("is_stacked"):
             if p.get("is_stack_root"):
@@ -583,6 +595,7 @@ def format_html_summary(summary_data: Dict[str, Any]) -> str:
         <tr>
             <td>
                 <a href="{esc(p.get('html_url'))}" target="_blank" class="pr-link"><strong>#{esc(p.get('number'))}</strong>: {esc(p.get('title'))}</a>
+                {draft_badge_html}
                 {stack_badge_html}
             </td>
             <td><code>{esc(p.get('repo'))}</code></td>

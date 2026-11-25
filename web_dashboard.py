@@ -493,9 +493,12 @@ class DashboardBackend:
             item["has_conflict"] = has_conflict
             item["mergeable_state"] = mergeable_state
             bot_changes_req = (bot_outcome == "CHANGES_REQUESTED") or (item.get("status_badge") == "OTHER_CHANGES_REQUESTED")
+            is_draft = bool(item.get("is_draft", False) or item.get("draft", False))
+            item["is_draft"] = is_draft
 
             is_ready_to_merge = bool(
-                total_approvals >= 2
+                not is_draft
+                and total_approvals >= 2
                 and not has_other_changes
                 and not bot_changes_req
                 and not has_conflict
@@ -608,6 +611,7 @@ class DashboardBackend:
                 "title": pr_status.get("title", f"PR #{num}"),
                 "author": pr_status.get("author", "Unknown"),
                 "is_own_pr": pr_status.get("is_own_pr", False),
+                "is_draft": bool(pr_status.get("is_draft", False)),
                 "base_ref": pr_status.get("base_ref", "main"),
                 "head_ref": pr_status.get("head_ref", ""),
                 "head_sha": pr_status.get("head_sha", ""),

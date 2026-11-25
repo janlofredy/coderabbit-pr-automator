@@ -171,6 +171,8 @@ class RepositoryManagementService:
         if not m_state:
             m_state = "clean" if review_summary.get("has_conflict") is False else "unknown"
 
+        is_draft = bool(pr.get("draft", False) or (cached_entry.get("is_draft", False) if cached_entry else False))
+
         return {
             "pr_key": pr_key,
             "repo": full_name,
@@ -178,6 +180,7 @@ class RepositoryManagementService:
             "title": pr.get("title", ""),
             "author": author,
             "is_own_pr": is_own,
+            "is_draft": is_draft,
             "base_ref": base_ref,
             "base_sha": base_sha,
             "base_tip_sha": current_base_tip or cached_base_tip,
@@ -220,6 +223,8 @@ class RepositoryManagementService:
         base_sha = (pr.get("base") or {}).get("sha", "")
         updated_at = pr.get("updated_at", "")
 
+        is_draft = bool(pr.get("draft", False))
+
         return {
             "pr_key": pr_key,
             "repo": full_name,
@@ -227,6 +232,7 @@ class RepositoryManagementService:
             "title": pr.get("title", ""),
             "author": author,
             "is_own_pr": is_own,
+            "is_draft": is_draft,
             "base_ref": base_ref,
             "base_sha": base_sha,
             "base_tip_sha": "",

@@ -988,6 +988,7 @@ class GitHubClient:
                 number
                 title
                 url
+                isDraft
                 createdAt
                 updatedAt
                 mergeable
@@ -1071,6 +1072,7 @@ class GitHubClient:
             pr_key = f"{full_name}#{num}"
             author = ((node.get("author") or {}).get("login")) or ""
             is_own = bool(resolved_auth_user and author.lower() == resolved_auth_user.lower())
+            is_draft = bool(node.get("isDraft", False))
             base_ref = node.get("baseRefName") or ""
             base_sha = node.get("baseRefOid") or ""
             base_tip_sha = (((node.get("baseRef") or {}).get("target") or {}).get("oid")) or ""
@@ -1142,6 +1144,7 @@ class GitHubClient:
                 "title": node.get("title") or "",
                 "author": author,
                 "is_own_pr": is_own,
+                "is_draft": is_draft,
                 "base_ref": base_ref,
                 "base_sha": base_sha,
                 "base_tip_sha": base_tip_sha,
