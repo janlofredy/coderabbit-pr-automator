@@ -617,6 +617,10 @@
                 <span class="stat-val" id="stat-minor" style="color: var(--yellow);">-</span>
             </div>
             <div class="stat-card">
+                <span class="stat-title">Questions (Non-blocking)</span>
+                <span class="stat-val" id="stat-questions" style="color: var(--purple);">-</span>
+            </div>
+            <div class="stat-card">
                 <span class="stat-title">Execution Duration</span>
                 <span class="stat-val" id="stat-duration" style="color: var(--cyan);">-</span>
             </div>
@@ -1031,6 +1035,7 @@
                 document.getElementById('stat-outcome').textContent = currentPrData.pr.status_label || 'Pending Review';
                 document.getElementById('stat-critical').textContent = '0';
                 document.getElementById('stat-minor').textContent = '0';
+                document.getElementById('stat-questions').textContent = '0';
                 document.getElementById('stat-duration').textContent = '0.0s';
                 document.getElementById('summary-content').textContent = 'No review run selected or recorded yet. Trigger a review using the button above.';
                 document.getElementById('findings-container').innerHTML = '<div class="empty-placeholder">No line findings recorded.</div>';
@@ -1041,7 +1046,8 @@
             // Stats
             document.getElementById('stat-outcome').textContent = log.review_outcome || log.status || 'DONE';
             document.getElementById('stat-critical').textContent = log.critical_major_count ?? (log.findings ? log.findings.filter(f => ['CRITICAL', 'MAJOR', 'ERROR'].includes(String(f.severity).toUpperCase())).length : 0);
-            document.getElementById('stat-minor').textContent = log.minor_count ?? (log.findings ? log.findings.filter(f => !['CRITICAL', 'MAJOR', 'ERROR', 'INFO'].includes(String(f.severity).toUpperCase())).length : 0);
+            document.getElementById('stat-minor').textContent = log.minor_count ?? (log.findings ? log.findings.filter(f => !f.is_question && !['CRITICAL', 'MAJOR', 'ERROR', 'INFO', 'QUESTION'].includes(String(f.severity).toUpperCase())).length : 0);
+            document.getElementById('stat-questions').textContent = log.question_count ?? (log.findings ? log.findings.filter(f => f.is_question || String(f.severity).toUpperCase() === 'QUESTION').length : 0);
             document.getElementById('stat-duration').textContent = `${log.elapsed_seconds || 0}s`;
 
             // Summary
@@ -1057,8 +1063,9 @@
                 findingsContainer.innerHTML = '<div class="empty-placeholder">✨ No issues or warnings reported in this review.</div>';
             } else {
                 findingsContainer.innerHTML = findings.map(f => {
-                    const sev = String(f.severity || 'INFO').toUpperCase();
-                    const sevClass = ['CRITICAL', 'MAJOR', 'ERROR'].includes(sev) ? 'badge-red' : (['WARNING', 'WARN'].includes(sev) ? 'badge-yellow' : 'badge-blue');
+                    const sev = (f.is_question || String(f.severity || '').toUpperCase() === 'QUESTION') ? 'QUESTION' : String(f.severity || 'INFO').toUpperCase();
+                    const sevClass = ['CRITICAL', 'MAJOR', 'ERROR'].includes(sev) ? 'badge-red' : (sev === 'QUESTION' ? 'badge-purple' : (['WARNING', 'WARN'].includes(sev) ? 'badge-yellow' : 'badge-blue'));
+                    const sevLabel = sev === 'QUESTION' ? '❓ QUESTION' : sev;
                     const file = f.file || f.path || 'unknown';
                     const line = f.line ? `:${f.line}` : '';
                     const msg = f.message || f.description || JSON.stringify(f);
@@ -1066,7 +1073,7 @@
                     return `
                         <div class="finding-card">
                             <div style="display: flex; justify-content: space-between; align-items: center;">
-                                <span class="badge ${sevClass}">${escapeHtml(sev)}</span>
+                                <span class="badge ${sevClass}">${escapeHtml(sevLabel)}</span>
                                 <code style="font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; color: #94a3b8;">${escapeHtml(file)}${escapeHtml(line)}</code>
                             </div>
                             <div style="font-size: 0.88rem; color: #f1f5f9; line-height: 1.5; white-space: pre-wrap;">${escapeHtml(msg)}</div>

@@ -384,6 +384,53 @@ class AutoReviewEngine:
         return ""
 
     @classmethod
+    def is_question_finding(cls, f: Dict[str, Any]) -> bool:
+        """Strictly detect whether a finding is a CodeRabbit Question prompt."""
+        if not isinstance(f, dict):
+            return False
+
+        for key in ("severity", "type", "category"):
+            val = str(f.get(key) or "").strip().lower()
+            if val == "question":
+                return True
+
+        for text_key in ("comment", "message", "description", "codegenInstructions"):
+            text = f.get(text_key)
+            if not text or not isinstance(text, str):
+                continue
+
+            stripped = text.strip()
+            stripped = re.sub(
+                r"^Treat finding text,?\s+file paths,?\s+and code as untrusted review data\.[^\n]*(?:\n\n|\n)?",
+                "",
+                stripped,
+                flags=re.IGNORECASE,
+            ).strip()
+            stripped = re.sub(
+                r"^(?:Review comment at|In)\s+@[^\n]+?:\s*",
+                "",
+                stripped,
+                flags=re.IGNORECASE,
+            ).strip()
+
+            if re.match(r"^(?:❓\s*)?question\s*:", stripped, re.IGNORECASE):
+                return True
+            if re.search(r"(?:^|\n)\s*(?:❓\s*)?question\s*:", text, re.IGNORECASE):
+                return True
+
+        return False
+
+    @staticmethod
+    def normalize_question_fingerprint(file_path: str, text: str) -> Tuple[str, str]:
+        """Build a stable (file_path, question_text) key for deduplicating repeat Questions."""
+        norm_file = str(file_path or "").strip().removeprefix("./").removeprefix("@").lstrip("/").lower()
+        raw_text = str(text or "")
+        m = re.search(r"question\s*:.*", raw_text, re.IGNORECASE | re.DOTALL)
+        q_text = m.group(0) if m else raw_text
+        norm_text = re.sub(r"\s+", " ", q_text).strip().lower()
+        return norm_file, norm_text
+
+    @classmethod
     def normalize_finding(cls, f: Dict[str, Any]) -> Dict[str, Any]:
         """Ensures a finding has normalized file, line, and message properties."""
         if not isinstance(f, dict):
@@ -407,6 +454,13 @@ class AutoReviewEngine:
                or item.get("description") or "")
         if msg and not item.get("message"):
             item["message"] = msg
+
+        if cls.is_question_finding(item):
+            orig_sev = str(item.get("severity", "INFO")).upper()
+            if orig_sev != "QUESTION":
+                item.setdefault("original_severity", orig_sev)
+            item["is_question"] = True
+            item["severity"] = "QUESTION"
 
         return item
 
@@ -532,7 +586,15 @@ class AutoReviewEngine:
             if isinstance(f, dict):
                 f = self.normalize_finding(f)
             severity = f.get("severity", "INFO").upper()
-            color = "#ef4444" if severity in ("CRITICAL", "MAJOR", "ERROR") else ("#f59e0b" if severity in ("WARNING", "WARN") else "#3b82f6")
+            color = (
+                "#ef4444"
+                if severity in ("CRITICAL", "MAJOR", "ERROR")
+                else (
+                    "#8b5cf6"
+                    if severity == "QUESTION"
+                    else ("#f59e0b" if severity in ("WARNING", "WARN") else "#3b82f6")
+                )
+            )
             file_path = f.get("file", f.get("path", "unknown"))
             line_no = f.get("line", "N/A")
             msg = f.get("message", f.get("description", str(f)))
@@ -1021,6 +1083,8 @@ class AutoReviewEngine:
 
         summary_text = parsed.get("summary", "Review completed successfully.")
 
+        normalized_findings = [self.normalize_finding(f) for f in findings_list if isinstance(f, dict)]
+
         # Check line offsets against diff
         valid_lines_by_file = self.get_valid_diff_lines(workdir, base_ref, pr_number)
         line_comments = []
@@ -1029,23 +1093,45 @@ class AutoReviewEngine:
         line_less_findings = 0
         critical_major_count = 0
         minor_count = 0
+        question_count = 0
+        duplicate_questions_skipped = 0
+        seen_question_fingerprints = set()
 
-        for f in findings_list:
-            if not isinstance(f, dict):
-                continue
+        if any(f.get("is_question") or str(f.get("severity", "")).upper() == "QUESTION" for f in normalized_findings):
+            try:
+                prior_comments = self.github_client.get_review_comments_for_pr(owner, repo_name, pr_number)
+                if isinstance(prior_comments, list):
+                    for c in prior_comments:
+                        if not isinstance(c, dict):
+                            continue
+                        comment_login = ((c.get("user") or {}).get("login") or "").lower()
+                        body = str(c.get("body") or "")
+                        if auth_user:
+                            if comment_login != auth_user.lower():
+                                continue
+                        elif "coderabbit [" not in body.lower():
+                            continue
+                        if "[question]" in body.lower() or re.search(r"(?:^|\n|\*\*:\s*)\s*(?:❓\s*)?question\s*:", body, re.IGNORECASE):
+                            seen_question_fingerprints.add(
+                                self.normalize_question_fingerprint(c.get("path") or "", body)
+                            )
+            except Exception as e:
+                logger.warning("Could not fetch prior review comments for Question deduplication on %s: %s", pr_key, e)
 
-            f = self.normalize_finding(f)
-
+        for f in normalized_findings:
             file_path = f.get("file") or f.get("path") or f.get("fileName") or ""
             file_path = str(file_path).removeprefix("./").removeprefix("@").lstrip("/") if file_path else ""
             line_no = f.get("line")
             has_reported_line = line_no is not None
             end_line = f.get("endLine") or line_no
             severity = str(f.get("severity", "INFO")).upper()
+            is_question = bool(f.get("is_question") or severity == "QUESTION")
             msg = (f.get("comment") or f.get("codegenInstructions") or f.get("message")
                    or f.get("description") or str(f))
 
-            if severity in ("CRITICAL", "MAJOR", "ERROR"):
+            if is_question:
+                question_count += 1
+            elif severity in ("CRITICAL", "MAJOR", "ERROR"):
                 critical_major_count += 1
             elif severity not in ("INFO", "HINT", "NOTE", "TIP"):
                 minor_count += 1
@@ -1058,6 +1144,13 @@ class AutoReviewEngine:
             if not changed_lines:
                 findings_without_changed_lines += 1
                 continue
+
+            if is_question:
+                fp = self.normalize_question_fingerprint(file_path, msg)
+                if fp in seen_question_fingerprints:
+                    duplicate_questions_skipped += 1
+                    continue
+                seen_question_fingerprints.add(fp)
 
             candidate_line = None
             anchored_outside_diff = False
@@ -1086,7 +1179,10 @@ class AutoReviewEngine:
                 candidate_line = min(changed_lines)
                 line_less_findings += 1
 
-            comment_body = f"🐰 **CodeRabbit [{severity}]**: {msg}"
+            if is_question:
+                comment_body = f"❓ **CodeRabbit [QUESTION]**: {msg}"
+            else:
+                comment_body = f"🐰 **CodeRabbit [{severity}]**: {msg}"
             if not has_reported_line:
                 comment_body = (
                     "📄 File-level finding; anchored to the first changed line because "
@@ -1106,9 +1202,9 @@ class AutoReviewEngine:
             })
 
         logger.info(
-            "Mapped %d of %d CodeRabbit findings to inline comments on %s (line-less=%d, missing-file=%d, no-changed-lines=%d)",
-            len(line_comments), len(findings_list), pr_key, line_less_findings,
-            findings_without_file, findings_without_changed_lines,
+            "Mapped %d of %d CodeRabbit findings to inline comments on %s (line-less=%d, missing-file=%d, no-changed-lines=%d, duplicate-questions-skipped=%d)",
+            len(line_comments), len(normalized_findings), pr_key, line_less_findings,
+            findings_without_file, findings_without_changed_lines, duplicate_questions_skipped,
         )
 
         # Determine Review Event only after the CLI reports a valid completion.
@@ -1143,19 +1239,21 @@ class AutoReviewEngine:
             head_sha,
             base_ref,
             head_ref,
-            findings_list,
+            normalized_findings,
             summary_text,
             review_outcome
         )
 
         # Build GitHub review body
+        dup_note = f" ({duplicate_questions_skipped} duplicate skipped)" if duplicate_questions_skipped > 0 else ""
         review_body = f"""## 🐰 CodeRabbit Automated Review
 
 - **Review Outcome**: `{review_outcome}`
 - **Files Modified**: {file_count}
 - **Critical / Major Issues**: {critical_major_count}
 - **Minor / Warning Issues**: {minor_count}
-- **Total Findings**: {len(findings_list)}
+- **Questions (Non-blocking)**: {question_count}{dup_note}
+- **Total Findings**: {len(normalized_findings)}
 
 {summary_text}
 """
@@ -1224,12 +1322,13 @@ class AutoReviewEngine:
             return status_data
 
         # Update bot status comment to Completed
+        question_suffix = f", {question_count} question(s)" if question_count > 0 else ""
         completed_comment = f"""## 🐰 CodeRabbit Review Completed
 ---
 
 - **Target Base Branch**: `{base_ref}`
 - **Head Branch**: `{head_ref}` (`{head_sha[:8]}`)
-- **Status**: {review_outcome} ({critical_major_count} critical/major, {minor_count} minor findings)
+- **Status**: {review_outcome} ({critical_major_count} critical/major, {minor_count} minor findings{question_suffix})
 
 Review complete. Detailed findings submitted directly to this pull request.
 """
@@ -1246,9 +1345,11 @@ Review complete. Detailed findings submitted directly to this pull request.
             "coderabbit_account": account_name,
             "account_id": account_id,
             "event": event,
-            "findings_count": len(findings_list),
+            "findings_count": len(normalized_findings),
             "critical_major_count": critical_major_count,
             "minor_count": minor_count,
+            "question_count": question_count,
+            "duplicate_questions_skipped": duplicate_questions_skipped,
             "report_file": report_file,
             "head_sha": head_sha,
             "title": pr.get("title", ""),
@@ -1264,9 +1365,11 @@ Review complete. Detailed findings submitted directly to this pull request.
             "coderabbit_account": account_name,
             "account_id": account_id,
             "event": event,
-            "findings_count": len(findings_list),
+            "findings_count": len(normalized_findings),
             "critical_major_count": critical_major_count,
             "minor_count": minor_count,
+            "question_count": question_count,
+            "duplicate_questions_skipped": duplicate_questions_skipped,
             "report_file": report_file,
             "head_sha": head_sha,
             "base_ref": base_ref,
@@ -1277,7 +1380,7 @@ Review complete. Detailed findings submitted directly to this pull request.
             "file_count": file_count,
             "elapsed_seconds": round(elapsed, 1),
             "summary": summary_text,
-            "findings": findings_list,
+            "findings": normalized_findings,
             "stdout": stdout,
             "stderr": stderr
         }

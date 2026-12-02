@@ -503,6 +503,22 @@ class GitHubClient:
                 break
         return all_comments
 
+    def get_review_comments_for_pr(self, owner: str, repo: str, pr_number: int) -> List[Dict[str, Any]]:
+        """Retrieves inline pull request review comments on a pull request with pagination."""
+        all_comments: List[Dict[str, Any]] = []
+        page = 1
+        while True:
+            comments = self._request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/comments?per_page=100&page={page}")
+            if not comments or not isinstance(comments, list):
+                break
+            all_comments.extend(comments)
+            if len(comments) < 100:
+                break
+            page += 1
+            if page > 10:  # safety cap up to 1000 review comments
+                break
+        return all_comments
+
     def get_check_runs_summary(self, owner: str, repo: str, commit_sha: str) -> Dict[str, Any]:
         """
         Retrieves CI check runs for a commit to detect failures/errors and checks status.

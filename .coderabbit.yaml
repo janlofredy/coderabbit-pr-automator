@@ -20,8 +20,8 @@ reviews:
     - "!**/yarn.lock"
     - "!**/composer.lock"
   tone_instructions: >
-    Be extremely thorough and strict. Flag all issues including minor style
-    problems, potential bugs, security concerns, performance issues, and
-    code quality improvements. Point out missing error handling, type safety
-    issues, dead code, duplicated logic, and naming inconsistencies. Leave
-    no issue unreported regardless of severity. When in doubt, report it.
+    Be thorough and strict on verified bugs, security concerns, performance
+    issues, missing error handling, type safety issues, dead code, duplicated
+    logic, and naming inconsistencies. Only report issues you can verify from
+    the diff and repository context—avoid speculative Question/Check prompts
+    when behavior may already be enforced elsewhere.

@@ -2903,11 +2903,12 @@
             const dur = log.elapsed_seconds !== undefined ? `${log.elapsed_seconds}s` : null;
             const critMaj = log.critical_major_count;
             const minor = log.minor_count;
+            const questions = log.question_count || 0;
             const findingsTotal = log.findings_count;
 
             let findingsText = '';
             if (critMaj !== undefined || minor !== undefined) {
-                findingsText = `📊 ${critMaj || 0} crit/maj, ${minor || 0} minor`;
+                findingsText = `📊 ${critMaj || 0} crit/maj, ${minor || 0} minor${questions > 0 ? `, ${questions} question${questions === 1 ? '' : 's'}` : ''}`;
             } else if (findingsTotal !== undefined) {
                 findingsText = `📊 ${findingsTotal} finding${findingsTotal === 1 ? '' : 's'}`;
             }
@@ -3208,11 +3209,12 @@
             const dur = log.elapsed_seconds !== undefined ? `${log.elapsed_seconds}s` : null;
             const critMaj = log.critical_major_count;
             const minor = log.minor_count;
+            const questions = log.question_count || 0;
             const findingsTotal = log.findings_count;
 
             let findingsText = '';
             if (critMaj !== undefined || minor !== undefined) {
-                findingsText = `📊 ${critMaj || 0} crit/maj, ${minor || 0} minor`;
+                findingsText = `📊 ${critMaj || 0} crit/maj, ${minor || 0} minor${questions > 0 ? `, ${questions} question${questions === 1 ? '' : 's'}` : ''}`;
             } else if (findingsTotal !== undefined) {
                 findingsText = `📊 ${findingsTotal} finding${findingsTotal === 1 ? '' : 's'}`;
             }
