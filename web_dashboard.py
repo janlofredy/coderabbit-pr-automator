@@ -479,9 +479,8 @@ class DashboardBackend:
 
             # Ready to merge criteria:
             # 1. Total distinct approvals >= 2
-            # 2. No other changes requested and bot outcome is not CHANGES_REQUESTED
-            # 3. No merge conflict
-            # 4. Checks passed (checks_status is PASSED / SUCCESS, not ongoing, not failed, has_check_error is False)
+            # 2. No merge conflict
+            # 3. Checks passed (checks_status is PASSED / SUCCESS, not ongoing, not failed, has_check_error is False)
             checks_status = (item.get("checks_status") or "").strip().upper()
             has_failed_checks = item.get("has_check_error", False) or (checks_status in ("FAILED", "CHECKS FAILED"))
             has_ongoing_checks = checks_status in ("ONGOING", "CHECKS ONGOING", "PENDING")
@@ -492,15 +491,12 @@ class DashboardBackend:
             has_conflict = bool(item.get("has_conflict", False) or mergeable_state in ("dirty", "conflicting"))
             item["has_conflict"] = has_conflict
             item["mergeable_state"] = mergeable_state
-            bot_changes_req = (bot_outcome == "CHANGES_REQUESTED") or (item.get("status_badge") == "OTHER_CHANGES_REQUESTED")
             is_draft = bool(item.get("is_draft", False) or item.get("draft", False))
             item["is_draft"] = is_draft
 
             is_ready_to_merge = bool(
                 not is_draft
                 and total_approvals >= 2
-                and not has_other_changes
-                and not bot_changes_req
                 and not has_conflict
                 and mergeable_state not in ("dirty", "conflicting", "unknown")
                 and not has_failed_checks

@@ -325,9 +325,13 @@ class TestDailySummaryEngine(unittest.TestCase):
         self.assertEqual(compute_pr_summary_status({"is_draft": True}), "Draft")
         self.assertEqual(compute_pr_summary_status({"draft": True}), "Draft")
 
-        # 4. Ready to Merge - ONLY when ready_to_merge is True
+        # 4. Ready to Merge - ONLY when ready_to_merge is True (even if change requests exist)
         self.assertEqual(compute_pr_summary_status({"ready_to_merge": True}), "Ready to Merge")
         self.assertEqual(compute_pr_summary_status({"ready_to_merge": True, "status_badge": "APPROVED_BY_YOU"}), "Ready to Merge")
+        self.assertEqual(compute_pr_summary_status({"ready_to_merge": True, "has_other_changes_requested": True}), "Ready to Merge")
+        self.assertEqual(compute_pr_summary_status({"ready_to_merge": True, "other_changes_requested_by": ["alice"]}), "Ready to Merge")
+        self.assertEqual(compute_pr_summary_status({"ready_to_merge": True, "status_badge": "OTHER_CHANGES_REQUESTED"}), "Ready to Merge")
+        self.assertEqual(compute_pr_summary_status({"ready_to_merge": True, "bot_review_outcome": "CHANGES_REQUESTED"}), "Ready to Merge")
 
         # 5. Not Reviewed - bot approved alone is not enough if PR is not ready to merge
         self.assertEqual(compute_pr_summary_status({}), "Not Reviewed")

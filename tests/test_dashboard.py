@@ -869,14 +869,36 @@ class TestDashboardBackend(unittest.TestCase):
         pr = self.backend.get_annotated_status()["pull_requests"][0]
         self.assertFalse(pr["ready_to_merge"])
 
-        # Case 5: 2 approvals but changes requested -> NOT ready to merge
+        # Case 5: 2 approvals and changes requested -> STILL ready to merge
         self.backend.repository_service._cached_prs = []
         self.gh_client.get_pr_review_summary.return_value["has_conflict"] = False
         self.gh_client.get_pr_review_summary.return_value["has_other_changes_requested"] = True
         self.gh_client.get_pr_review_summary.return_value["other_changes_requested_by"] = ["tech-lead"]
         self.backend.refresh_pr_cache()
         pr = self.backend.get_annotated_status()["pull_requests"][0]
-        self.assertFalse(pr["ready_to_merge"])
+        self.assertTrue(pr["ready_to_merge"])
+
+        # Case 5b: 2 other distinct approvals and bot outcome CHANGES_REQUESTED -> STILL ready to merge
+        self.backend.repository_service._cached_prs = []
+        self.gh_client.get_pr_review_summary.return_value = {
+            "has_other_changes_requested": False,
+            "other_changes_requested_by": [],
+            "other_approved_by": ["senior-bot2", "tech-lead"],
+            "other_commented_by": [],
+            "has_other_commented": False,
+            "has_user_auto_approved": False,
+            "has_user_manually_approved": False,
+            "has_check_error": False,
+            "failed_checks": [],
+            "checks_status": "PASSED",
+            "has_conflict": False,
+            "has_user_reviewed": True,
+            "user_review_state": "CHANGES_REQUESTED"
+        }
+        self.backend.refresh_pr_cache()
+        pr = self.backend.get_annotated_status()["pull_requests"][0]
+        self.assertEqual(pr["total_approvals"], 2)
+        self.assertTrue(pr["ready_to_merge"])
 
         # Case 6: Bot auto approved AND manually approved from same account -> 1 approval (user account is the bot)
         self.backend.repository_service._cached_prs = []

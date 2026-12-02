@@ -46,6 +46,17 @@ def compute_pr_summary_status(pr: Dict[str, Any]) -> str:
     if has_check_error or checks_status in ("FAILED", "CHECKS FAILED", "FAILURE", "ACTION_REQUIRED"):
         return "CI Failed"
 
+    # If blocked by stack parent, this PR cannot be merged yet
+    if pr.get("is_stack_blocked"):
+        return "Needs Work"
+
+    ready_to_merge = bool(pr.get("ready_to_merge", False))
+
+    # A PR is Ready to Merge if the actual overall status meets all merge criteria
+    # (>=2 distinct approvals, checks passing, clean mergeable state, not blocked by stack)
+    if ready_to_merge:
+        return "Ready to Merge"
+
     status_badge = str(pr.get("status_badge") or "").upper()
     has_other_changes = bool(pr.get("has_other_changes_requested", False))
     other_changes = pr.get("other_changes_requested_by") or []
@@ -64,20 +75,9 @@ def compute_pr_summary_status(pr: Dict[str, Any]) -> str:
     ):
         return "Needs Work"
 
-    # If blocked by stack parent, this PR cannot be merged yet
-    if pr.get("is_stack_blocked"):
-        return "Needs Work"
-
-    ready_to_merge = bool(pr.get("ready_to_merge", False))
-
     # If other reviewers commented and PR is not ready to merge, it needs work/attention
     if (has_other_commented or len(other_commented) > 0) and not ready_to_merge:
         return "Needs Work"
-
-    # A PR is ONLY Ready to Merge if the actual overall status meets all merge criteria
-    # (>=2 distinct approvals, checks passing, clean mergeable state, not blocked by stack or change requests)
-    if ready_to_merge:
-        return "Ready to Merge"
 
     return "Not Reviewed"
 
