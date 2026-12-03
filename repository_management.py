@@ -100,6 +100,7 @@ class RepositoryManagementService:
         auth_user: Optional[str] = None,
         cached_entry: Optional[Dict[str, Any]] = None,
         base_branch_tips: Optional[Dict[str, str]] = None,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         """Builds a cached PR dictionary, reusing cached review summary if PR has not changed."""
         num = pr.get("number")
@@ -130,7 +131,8 @@ class RepositoryManagementService:
             base_tip_matches = False
 
         can_reuse_cache = (
-            cached_entry is not None
+            not force_refresh
+            and cached_entry is not None
             and cached_entry.get("head_sha") == head_sha
             and base_tip_matches
             and (not base_sha or not cached_entry.get("base_sha") or cached_entry.get("base_sha") == base_sha)
@@ -260,7 +262,7 @@ class RepositoryManagementService:
             "user_review_state": None,
         }
 
-    def fetch_repo_prs(self, repo_info: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    def fetch_repo_prs(self, repo_info: Dict[str, Any], force_refresh: bool = False) -> Optional[List[Dict[str, Any]]]:
         full_name = repo_info.get("full_name", "")
         if not full_name:
             return []
@@ -333,6 +335,7 @@ class RepositoryManagementService:
                     auth_user,
                     cache_by_key.get(f"{full_name}#{pr.get('number')}"),
                     base_branch_tips,
+                    force_refresh,
                 )
                 for pr in prs
             ]
@@ -424,6 +427,127 @@ class RepositoryManagementService:
         with self._cache_lock:
             pr = next((item for item in self._cached_prs if item.get("pr_key") == pr_key), None)
             return dict(pr) if pr else None
+
+    def refresh_single_repo(self, full_name: str, force_refresh: bool = True) -> Optional[List[Dict[str, Any]]]:
+        """Refreshes cached open PRs for a single repository directly from GitHub."""
+        repo_name = (full_name or "").strip()
+        if not repo_name or "/" not in repo_name:
+            raise ValueError("Repository must be in 'owner/repo' format")
+
+        with self._activity("REFRESHING_REPOSITORY", f"Refreshing pull requests for {repo_name} from GitHub"):
+            repo_results = self.fetch_repo_prs({"full_name": repo_name}, force_refresh=force_refresh)
+            if repo_results is None:
+                return None
+
+            repo_lower = repo_name.lower()
+            with self._cache_lock:
+                remaining = [
+                    dict(p) for p in self._cached_prs
+                    if (p.get("repo") or "").lower() != repo_lower
+                ]
+                collected = remaining + list(repo_results)
+                collected.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
+                self._cached_prs = collected
+                self._cache_version += 1
+                snapshot = list(self._cached_prs)
+
+            if self.state_manager is not None and hasattr(self.state_manager, "save_pr_cache"):
+                try:
+                    self.state_manager.save_pr_cache(snapshot)
+                except Exception as e:
+                    logger.warning("Could not persist PR cache after refreshing %s: %s", repo_name, e)
+
+            logger.info("Refreshed %d open PR(s) for repository %s.", len(repo_results), repo_name)
+            return repo_results
+
+    def refresh_single_pr(self, pr_key: str) -> Dict[str, Any]:
+        """Refreshes a single pull request's live status from GitHub and updates the PR cache."""
+        key = (pr_key or "").strip()
+        if "#" not in key:
+            raise ValueError("pr_key must be in 'owner/repo#number' format")
+        full_name, num_str = key.rsplit("#", 1)
+        full_name = full_name.strip()
+        if "/" not in full_name or not num_str.isdigit() or int(num_str) <= 0:
+            raise ValueError("pr_key must be in 'owner/repo#number' format")
+        num = int(num_str)
+        owner, repo_name = GitHubClient.split_repo(full_name)
+
+        with self._activity("REFRESHING_PULL_REQUEST", f"Refreshing status for {key} from GitHub"):
+            pr_data = self.github_client.get_pr(owner, repo_name, num)
+            if not isinstance(pr_data, dict) or not pr_data:
+                raise RuntimeError(f"Empty PR response from GitHub for {key}")
+
+            state = str(pr_data.get("state") or "open").lower()
+            if state != "open":
+                with self._cache_lock:
+                    self._cached_prs = [
+                        dict(p) for p in self._cached_prs
+                        if p.get("pr_key") != key
+                    ]
+                    self._cache_version += 1
+                    snapshot = list(self._cached_prs)
+
+                if self.state_manager is not None and hasattr(self.state_manager, "save_pr_cache"):
+                    try:
+                        self.state_manager.save_pr_cache(snapshot)
+                    except Exception as e:
+                        logger.warning("Could not persist PR cache after removing closed PR %s: %s", key, e)
+
+                return {
+                    "pr_key": key,
+                    "state": state,
+                    "merged": bool(pr_data.get("merged", False)),
+                    "removed_from_open": True,
+                    "pr": None,
+                }
+
+            auth_user = self.github_client.get_username()
+            base_ref = (pr_data.get("base") or {}).get("ref", "")
+            base_branch_tips: Dict[str, str] = {}
+            if base_ref and hasattr(self.github_client, "get_branch"):
+                try:
+                    branch_data = self.github_client.get_branch(owner, repo_name, base_ref)
+                    if isinstance(branch_data, dict):
+                        sha = ((branch_data.get("commit") or {}).get("sha")) or ""
+                        if isinstance(sha, str) and sha:
+                            base_branch_tips[base_ref] = sha
+                except Exception as e:
+                    logger.debug("Could not fetch branch tip for %s/%s branch %s: %s", owner, repo_name, base_ref, e)
+
+            updated_item = self._build_pr_item(
+                full_name,
+                pr_data,
+                auth_user=auth_user,
+                cached_entry=None,
+                base_branch_tips=base_branch_tips,
+                force_refresh=True,
+            )
+
+            with self._cache_lock:
+                remaining = [
+                    dict(p) for p in self._cached_prs
+                    if p.get("pr_key") != key
+                ]
+                remaining.append(updated_item)
+                remaining.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
+                self._cached_prs = remaining
+                self._cache_version += 1
+                snapshot = list(self._cached_prs)
+
+            if self.state_manager is not None and hasattr(self.state_manager, "save_pr_cache"):
+                try:
+                    self.state_manager.save_pr_cache(snapshot)
+                except Exception as e:
+                    logger.warning("Could not persist PR cache after refreshing %s: %s", key, e)
+
+            logger.info("Refreshed PR %s from GitHub.", key)
+            return {
+                "pr_key": key,
+                "state": "open",
+                "merged": False,
+                "removed_from_open": False,
+                "pr": updated_item,
+            }
 
     def discover_and_enqueue_pending(self, state_manager, force: bool = False) -> int:
         """

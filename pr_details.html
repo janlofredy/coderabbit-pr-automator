@@ -593,6 +593,7 @@
                 <div style="display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap;">
                     <a id="pr-github-link" href="#" target="_blank" class="btn">GitHub ↗</a>
                     <a id="pr-report-link" href="#" target="_blank" class="btn btn-primary" style="display: none;">📄 HTML Report</a>
+                    <button id="btn-sync-pr" class="btn" onclick="syncPRFromGitHub()" title="Update PR status from GitHub">🔄 Sync GitHub</button>
                     <button id="btn-review" class="btn" onclick="triggerPRReview(false)">⚡ Run Review</button>
                     <button id="btn-force" class="btn btn-warning" onclick="triggerPRReview(true)" title="Force review and bypass rate limits">⚡ Force Review</button>
                 </div>
@@ -1117,6 +1118,41 @@
             }).catch(() => {
                 showToast("Could not copy logs to clipboard", "error");
             });
+        }
+
+        async function syncPRFromGitHub() {
+            if (!currentPrKey) return;
+            const btn = document.getElementById('btn-sync-pr');
+            const originalText = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = `<span class="btn-spinner"></span> Syncing...`;
+            showToast(`Updating ${currentPrKey} from GitHub...`, 'info');
+
+            try {
+                const res = await fetch('/api/pr/refresh', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pr_key: currentPrKey })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    if (data.removed_from_open) {
+                        const stateLabel = data.merged ? 'merged' : (data.state || 'closed');
+                        showToast(`${currentPrKey} is ${stateLabel} on GitHub.`, 'success');
+                    } else {
+                        showToast(`Updated ${currentPrKey} from GitHub.`, 'success');
+                    }
+                    await fetchPRDetails(true);
+                } else {
+                    showToast(`Failed to sync: ${data.error || 'Server error'}`, 'error');
+                }
+            } catch (err) {
+                console.error("Sync error:", err);
+                showToast('Network error syncing from GitHub.', 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = originalText;
+            }
         }
 
         async function triggerPRReview(force = false) {

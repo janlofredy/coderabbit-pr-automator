@@ -120,6 +120,21 @@ class DashboardBackend:
         """Compatibility facade; repository cache management lives in its service."""
         self.repository_service.refresh_pr_cache()
 
+    def refresh_repo_status(self, full_name: str) -> Optional[List[Dict[str, Any]]]:
+        """Refreshes a single repository's open PRs directly from GitHub and invalidates daily summary cache."""
+        result = self.repository_service.refresh_single_repo(full_name, force_refresh=True)
+        if result is not None:
+            with self._daily_summary_lock:
+                self._daily_summary_cache.clear()
+        return result
+
+    def refresh_pr_status(self, pr_key: str) -> Dict[str, Any]:
+        """Refreshes a single PR's live status directly from GitHub and invalidates daily summary cache."""
+        result = self.repository_service.refresh_single_pr(pr_key)
+        with self._daily_summary_lock:
+            self._daily_summary_cache.clear()
+        return result
+
     def _repo_polling_loop(self) -> None:
         """Independent daemon polling repositories, refreshing PR cache, and enqueuing jobs."""
         logger.info("Repository polling daemon started.")
@@ -1154,6 +1169,54 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             backend.refresh_pr_cache()
             self._set_headers(200)
             self.wfile.write(json.dumps({"removed": removed}).encode("utf-8"))
+            return
+
+        if path == "/api/repos/refresh":
+            full_name = str(data.get("full_name") or "").strip()
+            if not full_name or "/" not in full_name:
+                self._set_headers(400)
+                self.wfile.write(json.dumps({"error": "Repository must be in 'owner/repo' format"}).encode("utf-8"))
+                return
+            try:
+                prs = backend.refresh_repo_status(full_name)
+            except ValueError as e:
+                self._set_headers(400)
+                self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
+                return
+            except Exception as e:
+                self._set_headers(502)
+                self.wfile.write(json.dumps({"error": f"Failed to refresh '{full_name}' from GitHub: {e}"}).encode("utf-8"))
+                return
+            if prs is None:
+                self._set_headers(502)
+                self.wfile.write(json.dumps({"error": f"Failed to refresh '{full_name}' from GitHub"}).encode("utf-8"))
+                return
+            self._set_headers(200)
+            self.wfile.write(json.dumps({
+                "full_name": full_name,
+                "refreshed": True,
+                "open_prs_count": len(prs),
+            }).encode("utf-8"))
+            return
+
+        if path == "/api/pr/refresh":
+            pr_key = str(data.get("pr_key") or "").strip()
+            if not pr_key or "#" not in pr_key or "/" not in pr_key.split("#", 1)[0]:
+                self._set_headers(400)
+                self.wfile.write(json.dumps({"error": "pr_key must be in 'owner/repo#number' format"}).encode("utf-8"))
+                return
+            try:
+                result = backend.refresh_pr_status(pr_key)
+            except ValueError as e:
+                self._set_headers(400)
+                self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
+                return
+            except Exception as e:
+                self._set_headers(502)
+                self.wfile.write(json.dumps({"error": f"Failed to refresh '{pr_key}' from GitHub: {e}"}).encode("utf-8"))
+                return
+            self._set_headers(200)
+            self.wfile.write(json.dumps({**result, "refreshed": True}).encode("utf-8"))
             return
 
         if path == "/api/coderabbit-accounts/add":

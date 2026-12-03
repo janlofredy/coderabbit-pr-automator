@@ -332,6 +332,8 @@
         .repo-pr-group-header {
             display: flex;
             align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem;
             margin: 0 0 0.85rem;
             color: var(--text-main);
             font-size: 1rem;
@@ -2096,6 +2098,13 @@
                             <span>📁 ${escapeHtml(repo)}</span>
                             <span class="repo-pr-group-count">${repoPRs.length} ${repoPRs.length === 1 ? 'pull request' : 'pull requests'}</span>
                         </button>
+                        <button type="button"
+                                class="btn btn-sm btn-secondary"
+                                data-repo="${escapeHtml(repo)}"
+                                onclick="refreshRepoFromGitHub(this.dataset.repo, this)"
+                                title="Update status from GitHub for ${escapeHtml(repo)}">
+                            🔄 Sync
+                        </button>
                     </h3>
                     <div id="repo-content-${escapeHtml(repoSafeId)}" class="repo-pr-content" ${isCollapsed ? 'hidden' : ''}>
                         ${repoPRs.length === 0 ? `
@@ -2224,6 +2233,7 @@
                     <div class="pr-actions">
                         <a href="/pr-details?pr_key=${encodeURIComponent(pr.pr_key)}" class="btn btn-sm btn-primary" title="View pull request details">📄 Details</a>
                         <a href="${pr.html_url}" target="_blank" class="btn btn-sm">GitHub ↗</a>
+                        <button type="button" class="btn btn-sm btn-secondary" data-pr-key="${escapeHtml(pr.pr_key)}" onclick="refreshPrFromGitHub(this.dataset.prKey, this)" title="Update PR status from GitHub">🔄 Sync</button>
                         <button class="btn btn-sm" onclick="triggerReview('${pr.pr_key}', false, event)">⚡ Review</button>
                         <button class="btn btn-sm btn-warning" onclick="triggerReview('${pr.pr_key}', true, event)" title="Bypass rate limit or prior review">⚡ Force</button>
                     </div>
@@ -2398,6 +2408,7 @@
                 <div class="repo-item">
                     <span style="font-family: monospace; font-weight: 600;">${r.full_name}</span>
                     <div style="display: flex; gap: 0.5rem; align-items: center;">
+                        <button type="button" class="btn btn-sm btn-secondary" data-repo="${escapeHtml(r.full_name)}" onclick="refreshRepoFromGitHub(this.dataset.repo, this)" title="Update status from GitHub">🔄</button>
                         <button class="btn btn-sm ${r.enabled ? 'btn-success' : 'btn-secondary'}" onclick="toggleRepo('${r.full_name}')">
                             ${r.enabled ? 'Active' : 'Paused'}
                         </button>
@@ -2405,6 +2416,62 @@
                     </div>
                 </div>
             `).join('');
+        }
+
+        async function refreshRepoFromGitHub(fullName, btn) {
+            if (!fullName) return;
+            if (btn) setButtonLoading(btn, true, '<span class="spinner"></span>Syncing...');
+            showToast(`Updating ${fullName} from GitHub...`, 'info');
+            try {
+                const res = await fetch('/api/repos/refresh', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ full_name: fullName })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    showToast(`Updated ${fullName} from GitHub (${data.open_prs_count ?? 0} open PRs).`, 'success');
+                    await fetchStatus(true);
+                    renderRepoList();
+                } else {
+                    showToast(`Failed to update ${fullName}: ${data.error || 'Server error'}`, 'error');
+                }
+            } catch (err) {
+                console.error("Failed to refresh repo from GitHub:", err);
+                showToast(`Network error updating ${fullName}.`, 'error');
+            } finally {
+                if (btn) setButtonLoading(btn, false);
+            }
+        }
+
+        async function refreshPrFromGitHub(prKey, btn) {
+            if (!prKey) return;
+            if (btn) setButtonLoading(btn, true, '<span class="spinner"></span>Syncing...');
+            showToast(`Updating ${prKey} from GitHub...`, 'info');
+            try {
+                const res = await fetch('/api/pr/refresh', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pr_key: prKey })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    if (data.removed_from_open) {
+                        const stateLabel = data.merged ? 'merged' : (data.state || 'closed');
+                        showToast(`${prKey} is ${stateLabel} on GitHub; removed from open PRs.`, 'success');
+                    } else {
+                        showToast(`Updated ${prKey} from GitHub.`, 'success');
+                    }
+                    await fetchStatus(true);
+                } else {
+                    showToast(`Failed to update ${prKey}: ${data.error || 'Server error'}`, 'error');
+                }
+            } catch (err) {
+                console.error("Failed to refresh PR from GitHub:", err);
+                showToast(`Network error updating ${prKey}.`, 'error');
+            } finally {
+                if (btn) setButtonLoading(btn, false);
+            }
         }
 
         async function toggleRepo(fullName) {

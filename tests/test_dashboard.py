@@ -1746,6 +1746,186 @@ class TestDashboardBackend(unittest.TestCase):
         self.assertIsNotNone(details)
         self.assertTrue(details["pr"]["is_draft"])
 
+    def test_refresh_single_repo_bypasses_delta_cache_and_preserves_other_repos(self):
+        """Verify refresh_single_repo force-refreshes target repo PRs and preserves other repos."""
+        repo_svc = self.backend.repository_service
+        repo_svc._cached_prs = [
+            {
+                "pr_key": "owner/repo1#1",
+                "repo": "owner/repo1",
+                "number": 1,
+                "title": "Old title",
+                "head_sha": "sha1",
+                "base_sha": "base1",
+                "base_tip_sha": "tip1",
+                "updated_at": "2026-12-03T10:00:00Z",
+                "checks_status": "PASSED",
+                "mergeable_state": "clean",
+                "has_conflict": False,
+            },
+            {
+                "pr_key": "owner/repo2#2",
+                "repo": "owner/repo2",
+                "number": 2,
+                "title": "Other repo PR",
+                "updated_at": "2026-12-03T09:00:00Z",
+            },
+        ]
+        initial_ver = repo_svc.get_cache_version()
+
+        repo_svc.github_client.list_open_prs = MagicMock(return_value=[
+            {
+                "number": 1,
+                "title": "Old title",
+                "user": {"login": "alice"},
+                "head": {"ref": "feat", "sha": "sha1"},
+                "base": {"ref": "main", "sha": "base1"},
+                "html_url": "https://github.com/owner/repo1/pull/1",
+                "created_at": "2026-12-03T08:00:00Z",
+                "updated_at": "2026-12-03T10:00:00Z",
+            }
+        ])
+        repo_svc.github_client.get_username = MagicMock(return_value="bot_user")
+        repo_svc.github_client.get_branch = MagicMock(return_value={"commit": {"sha": "tip1"}})
+        repo_svc.github_client.get_pr_review_summary = MagicMock(return_value={
+            "has_other_changes_requested": False,
+            "other_changes_requested_by": [],
+            "other_approved_by": ["rev1", "rev2"],
+            "outdated_approvals_by": [],
+            "outdated_changes_requested_by": [],
+            "other_commented_by": [],
+            "has_other_commented": False,
+            "has_user_auto_approved": False,
+            "has_user_manually_approved": False,
+            "author_approved_in_text": False,
+            "has_check_error": False,
+            "failed_checks": [],
+            "checks_status": "PASSED",
+            "has_conflict": True,
+            "mergeable_state": "dirty",
+            "has_user_reviewed": False,
+            "user_review_state": None,
+        })
+
+        refreshed = repo_svc.refresh_single_repo("owner/repo1", force_refresh=True)
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(len(refreshed), 1)
+        self.assertTrue(refreshed[0]["has_conflict"])
+        # get_pr_review_summary was called despite identical SHAs/timestamps because force_refresh=True
+        repo_svc.github_client.get_pr_review_summary.assert_called_once()
+        self.assertEqual(repo_svc.get_cache_version(), initial_ver + 1)
+
+        cached = repo_svc.get_cached_prs()
+        keys = {p["pr_key"] for p in cached}
+        self.assertEqual(keys, {"owner/repo1#1", "owner/repo2#2"})
+
+    def test_refresh_single_pr_updates_open_and_removes_closed(self):
+        """Verify refresh_single_pr updates an open PR and removes a closed/merged PR from cache."""
+        repo_svc = self.backend.repository_service
+        repo_svc._cached_prs = [
+            {
+                "pr_key": "owner/repo1#10",
+                "repo": "owner/repo1",
+                "number": 10,
+                "title": "Stale title",
+                "updated_at": "2026-12-03T08:00:00Z",
+            }
+        ]
+        repo_svc.github_client.get_username = MagicMock(return_value="bot_user")
+        repo_svc.github_client.get_branch = MagicMock(return_value={"commit": {"sha": "tip_main"}})
+        repo_svc.github_client.get_pr = MagicMock(return_value={
+            "number": 10,
+            "state": "open",
+            "title": "Updated title",
+            "user": {"login": "alice"},
+            "head": {"ref": "feat", "sha": "new_sha"},
+            "base": {"ref": "main", "sha": "base_sha"},
+            "html_url": "https://github.com/owner/repo1/pull/10",
+            "created_at": "2026-12-03T07:00:00Z",
+            "updated_at": "2026-12-03T11:00:00Z",
+        })
+        repo_svc.github_client.get_pr_review_summary = MagicMock(return_value={
+            "has_check_error": True,
+            "failed_checks": ["ci/test"],
+            "checks_status": "FAILED",
+            "has_conflict": False,
+            "mergeable_state": "clean",
+        })
+
+        res_open = repo_svc.refresh_single_pr("owner/repo1#10")
+        self.assertFalse(res_open["removed_from_open"])
+        self.assertEqual(res_open["pr"]["title"], "Updated title")
+        self.assertTrue(res_open["pr"]["has_check_error"])
+        self.assertEqual(repo_svc.find_cached_pr("owner/repo1#10")["title"], "Updated title")
+
+        # Now simulate PR merged on GitHub
+        repo_svc.github_client.get_pr = MagicMock(return_value={
+            "number": 10,
+            "state": "closed",
+            "merged": True,
+        })
+        res_closed = repo_svc.refresh_single_pr("owner/repo1#10")
+        self.assertTrue(res_closed["removed_from_open"])
+        self.assertTrue(res_closed["merged"])
+        self.assertIsNone(repo_svc.find_cached_pr("owner/repo1#10"))
+
+    def test_manual_refresh_endpoints(self):
+        """Verify POST /api/repos/refresh and POST /api/pr/refresh status codes and responses."""
+        from io import BytesIO
+        import web_dashboard
+
+        mock_backend = MagicMock()
+        mock_backend.refresh_repo_status.return_value = [{"pr_key": "owner/repo#1"}]
+        mock_backend.refresh_pr_status.return_value = {
+            "pr_key": "owner/repo#1",
+            "state": "open",
+            "merged": False,
+            "removed_from_open": False,
+            "pr": {"pr_key": "owner/repo#1"},
+        }
+
+        def _invoke_post(path_str, payload):
+            body = json.dumps(payload).encode("utf-8")
+            h = web_dashboard.DashboardRequestHandler.__new__(web_dashboard.DashboardRequestHandler)
+            h.path = path_str
+            h.command = "POST"
+            h.headers = {"Content-Length": str(len(body))}
+            h.rfile = BytesIO(body)
+            h.wfile = BytesIO()
+            h.send_response = MagicMock()
+            h.send_header = MagicMock()
+            h.end_headers = MagicMock()
+            h.do_POST()
+            status_code = h.send_response.call_args[0][0]
+            resp_json = json.loads(h.wfile.getvalue().decode("utf-8"))
+            return status_code, resp_json
+
+        with patch("web_dashboard.backend", mock_backend):
+            # 200 repo refresh
+            code, data = _invoke_post("/api/repos/refresh", {"full_name": "owner/repo"})
+            self.assertEqual(code, 200)
+            self.assertTrue(data["refreshed"])
+            self.assertEqual(data["open_prs_count"], 1)
+
+            # 400 invalid repo
+            code, _ = _invoke_post("/api/repos/refresh", {"full_name": "invalid"})
+            self.assertEqual(code, 400)
+
+            # 502 repo refresh failure
+            mock_backend.refresh_repo_status.return_value = None
+            code, _ = _invoke_post("/api/repos/refresh", {"full_name": "owner/repo"})
+            self.assertEqual(code, 502)
+
+            # 200 PR refresh
+            code, data = _invoke_post("/api/pr/refresh", {"pr_key": "owner/repo#1"})
+            self.assertEqual(code, 200)
+            self.assertTrue(data["refreshed"])
+            self.assertEqual(data["pr_key"], "owner/repo#1")
+
+            # 400 invalid pr_key
+            code, _ = _invoke_post("/api/pr/refresh", {"pr_key": "bad-key"})
+            self.assertEqual(code, 400)
+
 if __name__ == "__main__":
     unittest.main()
 
