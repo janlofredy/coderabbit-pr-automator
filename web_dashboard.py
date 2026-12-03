@@ -1020,6 +1020,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             fmt = query_params.get("format", ["markdown"])[0].lower()
             snap_id = query_params.get("snapshot_id", [""])[0].strip()
             group = query_params.get("group", [""])[0].strip() or None
+            author = query_params.get("author", [""])[0].strip() or None
             if snap_id:
                 data = backend.state_manager.get_daily_snapshot(snap_id)
                 if not data:
@@ -1040,7 +1041,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             else:
-                rendered = format_markdown_summary(data, group=group).encode("utf-8")
+                rendered = format_markdown_summary(data, group=group, author=author).encode("utf-8")
                 self._send_bytes(
                     rendered,
                     200,

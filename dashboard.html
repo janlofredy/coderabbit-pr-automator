@@ -3731,6 +3731,112 @@
             const reviews = data.recent_reviews || [];
             const repos = data.repository_breakdown || [];
 
+            const computeFallbackActionItems = (pr) => {
+                if (Array.isArray(pr.action_items) && pr.action_items.length > 0) {
+                    return pr.action_items;
+                }
+                const items = [];
+                const mState = String(pr.mergeable_state || '').toLowerCase();
+                if (pr.has_conflict || mState === 'dirty' || mState === 'conflicting') {
+                    items.push('Merge conflict');
+                }
+                const checksSt = String(pr.checks_status || '').toUpperCase();
+                if (pr.has_check_error || ['FAILED', 'CHECKS FAILED', 'FAILURE', 'ACTION_REQUIRED'].includes(checksSt)) {
+                    items.push('Checks Failed');
+                }
+                const badge = String(pr.status_badge || '').toUpperCase();
+                const summarySt = String(pr.summary_status || '');
+                if (
+                    ['COMMENTS_POSTED', 'CHANGES_REQUESTED', 'OTHER_CHANGES_REQUESTED', 'NEEDS_WORK'].includes(badge) ||
+                    pr.has_other_changes_requested ||
+                    (Array.isArray(pr.other_changes_requested_by) && pr.other_changes_requested_by.length > 0) ||
+                    (pr.has_other_commented && !pr.ready_to_merge) ||
+                    (summarySt === 'Needs Work' && !pr.is_stack_blocked)
+                ) {
+                    items.push('Review Feedback');
+                }
+                if (pr.is_stack_blocked) {
+                    const parentNum = pr.stack_unready_ancestor_number || pr.stack_parent_number;
+                    items.push(parentNum ? `Blocked by #${parentNum}` : 'Blocked by stack parent');
+                }
+                if (pr.is_draft) {
+                    items.unshift('Draft');
+                }
+                if (items.length === 0) {
+                    return (pr.ready_to_merge || summarySt === 'Ready to Merge') ? ['Ready to Merge'] : ['Not Reviewed'];
+                }
+                return items;
+            };
+
+            const buildFallbackByAuthor = (prsList) => {
+                const shortToFull = {};
+                prsList.forEach(p => {
+                    const repo = String(p.repo || '').trim();
+                    if (repo) {
+                        const shortRepo = repo.includes('/') ? repo.split('/').pop() : repo;
+                        if (!shortToFull[shortRepo]) shortToFull[shortRepo] = new Set();
+                        shortToFull[shortRepo].add(repo);
+                    }
+                });
+                const grouped = {};
+                prsList.forEach(p => {
+                    const author = String(p.author || 'unknown').trim() || 'unknown';
+                    const repo = String(p.repo || '').trim();
+                    const shortRepo = repo.includes('/') ? repo.split('/').pop() : repo;
+                    const useShort = shortRepo && shortToFull[shortRepo] && shortToFull[shortRepo].size === 1;
+                    const shortLabel = useShort ? `${shortRepo}#${p.number}` : (repo ? `${repo}#${p.number}` : `#${p.number}`);
+                    const actionItems = computeFallbackActionItems(p);
+                    const needsAction = actionItems.some(it => !['Ready to Merge', 'Not Reviewed', 'Draft'].includes(it));
+                    if (!grouped[author]) grouped[author] = [];
+                    grouped[author].push({
+                        pr_key: p.pr_key || '',
+                        repo,
+                        number: p.number || 0,
+                        title: p.title || '',
+                        html_url: p.html_url || '#',
+                        short_link_label: shortLabel,
+                        action_items: actionItems,
+                        action_summary: actionItems.join(' / '),
+                        needs_action: needsAction,
+                        is_draft: !!p.is_draft,
+                        ready_to_merge: !!p.ready_to_merge,
+                    });
+                });
+                return Object.keys(grouped).map(author => {
+                    const prs = grouped[author].sort((a, b) => {
+                        if (a.needs_action !== b.needs_action) return a.needs_action ? -1 : 1;
+                        if (a.is_draft !== b.is_draft) return a.is_draft ? 1 : -1;
+                        if (a.ready_to_merge !== b.ready_to_merge) return a.ready_to_merge ? 1 : -1;
+                        if (b.action_items.length !== a.action_items.length) return b.action_items.length - a.action_items.length;
+                        return String(a.repo).localeCompare(String(b.repo)) || (Number(a.number) - Number(b.number));
+                    });
+                    return {
+                        author,
+                        total_open_prs: prs.length,
+                        needs_action_count: prs.filter(p => p.needs_action).length,
+                        ready_to_merge_count: prs.filter(p => p.ready_to_merge).length,
+                        prs,
+                    };
+                }).sort((a, b) => (b.needs_action_count - a.needs_action_count) || (b.total_open_prs - a.total_open_prs) || a.author.toLowerCase().localeCompare(b.author.toLowerCase()));
+            };
+
+            const byAuthor = (Array.isArray(data.open_prs_by_author) && data.open_prs_by_author.length > 0)
+                ? data.open_prs_by_author
+                : buildFallbackByAuthor(openPrs);
+
+            const renderActionItemBadge = (item) => {
+                if (item === 'Merge conflict' || item === 'Checks Failed') {
+                    return `<span class="badge badge-red" style="font-size: 0.7rem;">${escapeHtml(item)}</span>`;
+                }
+                if (item === 'Review Feedback' || item.startsWith('Blocked by')) {
+                    return `<span class="badge badge-yellow" style="font-size: 0.7rem;">${escapeHtml(item)}</span>`;
+                }
+                if (item === 'Ready to Merge') {
+                    return `<span class="badge badge-green" style="font-size: 0.7rem;">${escapeHtml(item)}</span>`;
+                }
+                return `<span class="badge badge-gray" style="font-size: 0.7rem;">${escapeHtml(item)}</span>`;
+            };
+
             // 1. KPI Metrics Grid
             const metricsHtml = `
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0.65rem;">
@@ -3804,6 +3910,54 @@
                     </div>
                 `;
             }
+
+            // 2.5 Per-Author Current Open PRs Summary
+            let byAuthorHtml = `
+                <div style="background: var(--card-bg, #111827); border: 1px solid var(--border-color); border-radius: 8px; padding: 1rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+                        <div style="font-size: 1rem; font-weight: 600; display: flex; align-items: center; gap: 0.4rem;">
+                            <span>👤</span> Current Open PRs by Author (${openPrs.length})
+                        </div>
+                        <button class="btn btn-secondary btn-sm" onclick="copyDailySummaryGroupMarkdown('by_author', this)" style="padding: 0.2rem 0.55rem; font-size: 0.72rem; display: inline-flex; align-items: center; gap: 0.25rem;">
+                            <span>📋</span> Copy Markdown
+                        </button>
+                    </div>
+            `;
+            if (!byAuthor || byAuthor.length === 0) {
+                byAuthorHtml += `<div style="text-align: center; color: var(--text-muted); padding: 1rem 0; font-size: 0.85rem;">No open pull requests across monitored repositories.</div>`;
+            } else {
+                byAuthorHtml += `
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0.75rem;">
+                        ${byAuthor.map(group => `
+                            <div style="background: rgba(255,255,255,0.02); border: 1px solid var(--border-color); border-radius: 6px; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; border-bottom: 1px solid rgba(255,255,255,0.06); padding-bottom: 0.45rem;">
+                                    <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
+                                        <span style="font-weight: 600; color: #f8fafc; font-size: 0.9rem;">@${escapeHtml(group.author)}</span>
+                                        <span class="badge badge-gray" style="font-size: 0.68rem;">${group.total_open_prs || 0} open</span>
+                                        ${(group.needs_action_count || 0) > 0 ? `<span class="badge badge-red" style="font-size: 0.68rem;">${group.needs_action_count} needs action</span>` : ''}
+                                    </div>
+                                    <button class="btn btn-secondary btn-sm" data-author="${escapeHtml(group.author)}" onclick="copyDailySummaryGroupMarkdown('by_author', this, this.dataset.author)" style="padding: 0.15rem 0.45rem; font-size: 0.68rem; display: inline-flex; align-items: center; gap: 0.2rem;" title="Copy Markdown for @${escapeHtml(group.author)}">
+                                        <span>📋</span> Copy
+                                    </button>
+                                </div>
+                                <div style="display: flex; flex-direction: column; gap: 0.4rem;">
+                                    ${(group.prs || []).map(p => `
+                                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; font-size: 0.82rem; padding: 0.25rem 0.35rem; background: rgba(0,0,0,0.2); border-radius: 4px;">
+                                            <a href="${escapeHtml(p.html_url || '#')}" target="_blank" title="${escapeHtml(p.title || '')}" style="color: #60a5fa; font-weight: 600; text-decoration: none; white-space: nowrap;">
+                                                ${escapeHtml(p.short_link_label || `#${p.number}`)}
+                                            </a>
+                                            <div style="display: flex; align-items: center; gap: 0.3rem; flex-wrap: wrap;">
+                                                ${(p.action_items || []).map(renderActionItemBadge).join('')}
+                                            </div>
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            </div>
+                        `).join('')}
+                    </div>
+                `;
+            }
+            byAuthorHtml += `</div>`;
 
             // 3. Open Pull Requests Table
             let openPrsHtml = `
@@ -4039,6 +4193,7 @@
             container.innerHTML = `
                 ${metricsHtml}
                 ${attentionHtml}
+                ${byAuthorHtml}
                 ${openPrsHtml}
                 ${mergedPrsHtml}
                 ${reviewsHtml}
@@ -4089,18 +4244,19 @@
             }
         }
 
-        async function copyDailySummaryGroupMarkdown(group, btn) {
+        async function copyDailySummaryGroupMarkdown(group, btn, author = '') {
             const select = document.getElementById('daily-summary-select');
             const snapId = select && select.value !== 'live' ? select.value : '';
             if (btn) setButtonLoading(btn, true, '<span class="spinner"></span>');
             try {
                 let url = `/api/daily-summary/export?format=markdown&group=${encodeURIComponent(group)}`;
+                if (author) url += `&author=${encodeURIComponent(author)}`;
                 if (snapId) url += `&snapshot_id=${encodeURIComponent(snapId)}`;
                 const res = await fetch(url);
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const mdText = await res.text();
                 await copyTextToClipboard(mdText);
-                showToast("Section copied to clipboard as Markdown!", "success");
+                showToast(author ? `Copied @${author}'s open PR summary as Markdown!` : "Section copied to clipboard as Markdown!", "success");
             } catch (err) {
                 console.error("Failed to copy section markdown:", err);
                 showToast("Failed to copy markdown: " + (err.message || String(err)), "error");

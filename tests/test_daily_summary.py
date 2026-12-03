@@ -11,6 +11,9 @@ from github_client import GitHubClient
 from daily_summary import (
     generate_daily_summary,
     compute_pr_summary_status,
+    compute_pr_action_items,
+    shorten_pr_label,
+    build_open_prs_by_author,
     format_markdown_summary,
     format_html_summary,
     format_relative_time,
@@ -692,6 +695,219 @@ class TestDailySummaryEngine(unittest.TestCase):
         self.assertTrue(pr_item["is_draft"])
         self.assertEqual(pr_item["summary_status"], "Draft")
         self.assertFalse(pr_item["ready_to_merge"])
+
+    def test_compute_pr_action_items_all_states(self):
+        """Verify compute_pr_action_items detects combined blockers, stack blocks, drafts, and fallbacks."""
+        # Combined blockers: conflict + checks failed + review feedback
+        combined = compute_pr_action_items({
+            "has_conflict": True,
+            "has_check_error": True,
+            "has_other_changes_requested": True,
+            "other_changes_requested_by": ["bob"],
+        })
+        self.assertEqual(combined, ["Merge conflict", "Checks Failed", "Review Feedback"])
+
+        # Dirty mergeable state + failed checks string + bot minor issues
+        combined_alt = compute_pr_action_items({
+            "mergeable_state": "dirty",
+            "checks_status": "FAILURE",
+            "bot_review_outcome": "NEEDS_WORK (MINOR ISSUES DETECTED)",
+        })
+        self.assertEqual(combined_alt, ["Merge conflict", "Checks Failed", "Review Feedback"])
+
+        # Stack blocked (does not add Review Feedback just from summary_status == Needs Work)
+        stacked = compute_pr_action_items({
+            "is_stack_blocked": True,
+            "stack_parent_number": 10,
+            "summary_status": "Needs Work",
+        })
+        self.assertEqual(stacked, ["Blocked by #10"])
+
+        # Draft alone vs Draft with conflict
+        self.assertEqual(compute_pr_action_items({"is_draft": True}), ["Draft"])
+        self.assertEqual(
+            compute_pr_action_items({"is_draft": True, "has_conflict": True}),
+            ["Draft", "Merge conflict"],
+        )
+
+        # Ready to Merge & Not Reviewed
+        self.assertEqual(compute_pr_action_items({"ready_to_merge": True}), ["Ready to Merge"])
+        self.assertEqual(compute_pr_action_items({}), ["Not Reviewed"])
+
+    def test_shorten_pr_label_unique_and_colliding_repos(self):
+        """Verify shorten_pr_label uses repo#num when unique and owner/repo#num when colliding."""
+        prs = [
+            {"repo": "org1/api", "number": 10, "author": "alice"},
+            {"repo": "org2/api", "number": 20, "author": "alice"},
+            {"repo": "org1/web", "number": 30, "author": "alice"},
+        ]
+        by_author = build_open_prs_by_author(prs)
+        self.assertEqual(len(by_author), 1)
+        labels = {p["number"]: p["short_link_label"] for p in by_author[0]["prs"]}
+        self.assertEqual(labels[10], "org1/api#10")
+        self.assertEqual(labels[20], "org2/api#20")
+        self.assertEqual(labels[30], "web#30")
+        self.assertEqual(shorten_pr_label({"repo": "owner/repo", "number": 5}), "repo#5")
+
+    def test_open_prs_by_author_grouping_sorting_and_exports(self):
+        """Verify generate_daily_summary populates open_prs_by_author and Markdown/HTML exports include it."""
+        annotated_status = {
+            "repositories": [
+                {"full_name": "org/api", "enabled": True},
+                {"full_name": "org/web", "enabled": True},
+            ],
+            "pull_requests": [
+                {
+                    "pr_key": "org/api#1",
+                    "repo": "org/api",
+                    "number": 1,
+                    "title": "Ready PR",
+                    "author": "bob",
+                    "html_url": "https://github.com/org/api/pull/1",
+                    "ready_to_merge": True,
+                },
+                {
+                    "pr_key": "org/api#2",
+                    "repo": "org/api",
+                    "number": 2,
+                    "title": "Conflict and CI PR",
+                    "author": "alice",
+                    "html_url": "https://github.com/org/api/pull/2",
+                    "has_conflict": True,
+                    "has_check_error": True,
+                    "ready_to_merge": False,
+                },
+                {
+                    "pr_key": "org/web#3",
+                    "repo": "org/web",
+                    "number": 3,
+                    "title": "Feedback PR",
+                    "author": "alice",
+                    "html_url": "https://github.com/org/web/pull/3",
+                    "status_badge": "COMMENTS_POSTED",
+                    "ready_to_merge": False,
+                },
+            ],
+        }
+        self.gh_client.list_recently_merged_prs.return_value = []
+        summary = generate_daily_summary(
+            annotated_status=annotated_status,
+            github_client=self.gh_client,
+            state_manager=self.state_mgr,
+            hours=24,
+        )
+
+        by_author = summary["open_prs_by_author"]
+        self.assertEqual([g["author"] for g in by_author], ["alice", "bob"])
+        self.assertEqual(by_author[0]["total_open_prs"], 2)
+        self.assertEqual(by_author[0]["needs_action_count"], 2)
+        self.assertEqual(by_author[0]["prs"][0]["short_link_label"], "api#2")
+        self.assertEqual(by_author[0]["prs"][0]["action_summary"], "Merge conflict / Checks Failed")
+        self.assertEqual(by_author[0]["prs"][1]["short_link_label"], "web#3")
+        self.assertEqual(by_author[0]["prs"][1]["action_summary"], "Review Feedback")
+        self.assertEqual(by_author[1]["needs_action_count"], 0)
+        self.assertEqual(by_author[1]["prs"][0]["action_summary"], "Ready to Merge")
+
+        # Full Markdown includes Open PRs by Author
+        full_md = format_markdown_summary(summary)
+        self.assertIn("## 👤 Open PRs by Author (3)", full_md)
+        self.assertIn("### @alice (2)", full_md)
+        self.assertIn("- [api#2](https://github.com/org/api/pull/2) - Merge conflict / Checks Failed", full_md)
+
+        # Group-scoped Markdown
+        group_md = format_markdown_summary(summary, group="by_author")
+        self.assertIn("## 👤 Open PRs by Author (3)", group_md)
+        self.assertIn("### @bob (1)", group_md)
+
+        # Author-scoped Markdown
+        alice_md = format_markdown_summary(summary, group="by_author", author="alice")
+        self.assertIn("### @alice (2)", alice_md)
+        self.assertNotIn("@bob", alice_md)
+
+        # Missing author Markdown
+        missing_md = format_markdown_summary(summary, group="by_author", author="nobody")
+        self.assertIn("No open pull requests for @nobody", missing_md)
+
+        # HTML export includes per-author section
+        html_out = format_html_summary(summary)
+        self.assertIn("Open PRs by Author (3)", html_out)
+        self.assertIn("@alice", html_out)
+        self.assertIn("api#2", html_out)
+        self.assertIn("Merge conflict / Checks Failed", html_out)
+
+    def test_export_endpoint_by_author_and_author_filter(self):
+        """Verify /api/daily-summary/export supports group=by_author and author=<name>."""
+        from io import BytesIO
+        mock_backend = MagicMock()
+        mock_backend.get_daily_summary.return_value = {
+            "date": "2026-12-03",
+            "open_prs": [
+                {
+                    "pr_key": "org/repo#7",
+                    "repo": "org/repo",
+                    "number": 7,
+                    "title": "Fix bug",
+                    "author": "alice",
+                    "html_url": "https://github.com/org/repo/pull/7",
+                    "action_items": ["Checks Failed"],
+                    "action_summary": "Checks Failed",
+                },
+                {
+                    "pr_key": "org/repo#8",
+                    "repo": "org/repo",
+                    "number": 8,
+                    "title": "Add docs",
+                    "author": "bob",
+                    "html_url": "https://github.com/org/repo/pull/8",
+                    "action_items": ["Ready to Merge"],
+                    "action_summary": "Ready to Merge",
+                },
+            ],
+            "open_prs_by_author": [
+                {
+                    "author": "alice",
+                    "total_open_prs": 1,
+                    "needs_action_count": 1,
+                    "ready_to_merge_count": 0,
+                    "prs": [
+                        {
+                            "short_link_label": "repo#7",
+                            "html_url": "https://github.com/org/repo/pull/7",
+                            "action_summary": "Checks Failed",
+                        }
+                    ],
+                },
+                {
+                    "author": "bob",
+                    "total_open_prs": 1,
+                    "needs_action_count": 0,
+                    "ready_to_merge_count": 1,
+                    "prs": [
+                        {
+                            "short_link_label": "repo#8",
+                            "html_url": "https://github.com/org/repo/pull/8",
+                            "action_summary": "Ready to Merge",
+                        }
+                    ],
+                },
+            ],
+        }
+
+        with patch("web_dashboard.backend", mock_backend):
+            handler = DashboardRequestHandler.__new__(DashboardRequestHandler)
+            handler.path = "/api/daily-summary/export?format=markdown&group=by_author&author=alice"
+            handler.command = "GET"
+            handler.wfile = BytesIO()
+            handler.rfile = BytesIO()
+            handler.send_response = MagicMock()
+            handler.send_header = MagicMock()
+            handler.end_headers = MagicMock()
+            handler.do_GET()
+
+            content = handler.wfile.getvalue().decode("utf-8")
+            self.assertIn("### @alice (1)", content)
+            self.assertIn("[repo#7](https://github.com/org/repo/pull/7) - Checks Failed", content)
+            self.assertNotIn("@bob", content)
 
 
 if __name__ == "__main__":
