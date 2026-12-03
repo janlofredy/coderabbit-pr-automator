@@ -323,7 +323,7 @@
 
         .pr-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+            grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr));
             gap: 1.25rem;
             margin-bottom: 2.5rem;
         }
@@ -624,6 +624,8 @@
             display: flex;
             flex-direction: column;
             justify-content: space-between;
+            container-type: inline-size;
+            min-width: 0;
             transition: transform 0.15s, border-color 0.15s;
         }
 
@@ -762,17 +764,142 @@
         }
 
         .pr-actions {
-            display: flex;
-            align-items: center;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.35fr);
+            align-items: stretch;
             gap: 0.5rem;
             margin-top: auto;
-            padding-top: 0.75rem;
+            padding-top: 0.85rem;
             border-top: 1px solid rgba(55, 65, 81, 0.5);
             width: 100%;
         }
 
-        .pr-actions .btn {
-            flex: 1;
+        .pr-actions > .btn {
+            width: 100%;
+            min-width: 0;
+            padding: 0.45rem 0.65rem;
+            justify-content: center;
+            gap: 0.35rem;
+        }
+
+        .pr-split-btn {
+            display: inline-flex;
+            align-items: stretch;
+            width: 100%;
+            min-width: 0;
+        }
+
+        .pr-split-main {
+            flex: 1 1 auto;
+            min-width: 0;
+            padding: 0.45rem 0.6rem;
+            justify-content: center;
+            gap: 0.35rem;
+            border-top-right-radius: 0;
+            border-bottom-right-radius: 0;
+            border-right: 0;
+        }
+
+        .pr-split-toggle {
+            flex: 0 0 auto;
+            width: 2rem;
+            padding: 0.45rem 0;
+            justify-content: center;
+            border-top-left-radius: 0;
+            border-bottom-left-radius: 0;
+            border-left: 1px solid rgba(255, 255, 255, 0.14);
+            font-size: 0.78rem;
+            line-height: 1;
+        }
+
+        .pr-split-toggle[aria-expanded="true"] {
+            background-color: var(--border-color);
+            color: var(--text-main);
+        }
+
+        .pr-split-menu {
+            background-color: var(--surface-color);
+            color: var(--text-main);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 0.35rem;
+            min-width: 205px;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+        }
+
+        @supports (position-area: block-start) {
+            .pr-split-menu {
+                position-area: block-start span-inline-start;
+                position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+                inset: auto;
+                margin: 0 0 0.4rem 0;
+            }
+        }
+
+        @supports not (position-area: block-start) {
+            .pr-split-menu {
+                position: fixed;
+                inset: auto;
+                margin: 0;
+            }
+        }
+
+        .pr-split-menu-list {
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+        }
+
+        .pr-split-menu-item {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 0.12rem;
+            width: 100%;
+            padding: 0.5rem 0.65rem;
+            border: 1px solid transparent;
+            border-radius: 6px;
+            background: transparent;
+            color: var(--text-main);
+            font-family: inherit;
+            font-size: 0.82rem;
+            font-weight: 600;
+            text-align: left;
+            cursor: pointer;
+            transition: background-color 0.15s ease, border-color 0.15s ease;
+        }
+
+        .pr-split-menu-item:hover,
+        .pr-split-menu-item:focus-visible {
+            background-color: var(--surface-hover);
+            border-color: var(--border-color);
+            outline: none;
+        }
+
+        .pr-split-menu-item-warning {
+            color: #fde68a;
+        }
+
+        .pr-split-menu-item-warning:hover,
+        .pr-split-menu-item-warning:focus-visible {
+            background-color: rgba(120, 53, 15, 0.45);
+            border-color: rgba(245, 158, 11, 0.5);
+        }
+
+        .pr-split-menu-hint {
+            font-size: 0.72rem;
+            font-weight: 400;
+            color: var(--text-muted);
+        }
+
+        @container (max-width: 340px) {
+            .pr-actions {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .pr-split-btn {
+                grid-column: 1 / -1;
+            }
         }
 
         /* Modal Styles */
@@ -2196,9 +2323,10 @@
                 }
 
                 const baseBranchUpper = (pr.base_ref || '').trim().toUpperCase();
+                const splitMenuId = 'pr-split-menu-' + String(pr.pr_key || pr.number).replace(/[^a-zA-Z0-9_-]/g, '-');
 
                 return `
-                <div class="pr-card">
+                <article class="pr-card">
                     <div>
                         ${pr.ready_to_merge ? `
                         <div class="ready-to-merge-banner">
@@ -2230,14 +2358,27 @@
                         ${pr.status_description ? `<div class="pr-status-description">${escapeHtml(pr.status_description)}</div>` : ''}
                         ${pr.status_badge === 'RATE_LIMITED' ? `<button class="btn btn-sm btn-danger" style="margin: -0.5rem 0 1rem;" onclick="clearRateLimit(this)">Clear shared cooldown</button>` : ''}
                     </div>
-                    <div class="pr-actions">
+                    <footer class="pr-actions">
                         <a href="/pr-details?pr_key=${encodeURIComponent(pr.pr_key)}" class="btn btn-sm btn-primary" title="View pull request details">📄 Details</a>
-                        <a href="${pr.html_url}" target="_blank" class="btn btn-sm">GitHub ↗</a>
-                        <button type="button" class="btn btn-sm btn-secondary" data-pr-key="${escapeHtml(pr.pr_key)}" onclick="refreshPrFromGitHub(this.dataset.prKey, this)" title="Update PR status from GitHub">🔄 Sync</button>
-                        <button class="btn btn-sm" onclick="triggerReview('${pr.pr_key}', false, event)">⚡ Review</button>
-                        <button class="btn btn-sm btn-warning" onclick="triggerReview('${pr.pr_key}', true, event)" title="Bypass rate limit or prior review">⚡ Force</button>
-                    </div>
-                </div>
+                        <a href="${pr.html_url}" target="_blank" rel="noopener noreferrer" class="btn btn-sm" title="Open pull request on GitHub">GitHub ↗</a>
+                        <div class="pr-split-btn">
+                            <button type="button" class="btn btn-sm pr-split-main" onclick="triggerReview('${pr.pr_key}', false, event)" title="Trigger CodeRabbit review">⚡ Review</button>
+                            <button type="button" class="btn btn-sm pr-split-toggle" popovertarget="${splitMenuId}" aria-expanded="false" aria-label="More review actions" title="Force review or sync from GitHub"><span aria-hidden="true">^</span></button>
+                            <div id="${splitMenuId}" class="pr-split-menu" popover="auto">
+                                <div class="pr-split-menu-list">
+                                    <button type="button" class="pr-split-menu-item pr-split-menu-item-warning" data-pr-key="${escapeHtml(pr.pr_key)}" onclick="runPrSplitAction(this, 'force')">
+                                        <span>⚡ Force Review</span>
+                                        <span class="pr-split-menu-hint">Bypass rate limit or prior review</span>
+                                    </button>
+                                    <button type="button" class="pr-split-menu-item" data-pr-key="${escapeHtml(pr.pr_key)}" onclick="runPrSplitAction(this, 'sync')">
+                                        <span>🔄 Sync from GitHub</span>
+                                        <span class="pr-split-menu-hint">Update PR status from GitHub</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </footer>
+                </article>
                 `;
             }).join('')}
                         </div>
@@ -2296,8 +2437,51 @@
             }
         }
 
+        function runPrSplitAction(itemBtn, action) {
+            const prKey = itemBtn?.dataset?.prKey;
+            if (!prKey) return;
+            const menu = itemBtn.closest('.pr-split-menu');
+            const splitBtn = itemBtn.closest('.pr-split-btn');
+            const mainBtn = splitBtn ? splitBtn.querySelector('.pr-split-main') : null;
+            if (menu && typeof menu.hidePopover === 'function') {
+                menu.hidePopover();
+            }
+            if (action === 'force') {
+                triggerReview(prKey, true, mainBtn);
+            } else if (action === 'sync') {
+                refreshPrFromGitHub(prKey, mainBtn);
+            }
+        }
+
+        document.addEventListener('toggle', (event) => {
+            const menu = event.target;
+            if (!(menu instanceof HTMLElement) || !menu.classList.contains('pr-split-menu') || !menu.id) return;
+            const isOpen = event.newState === 'open';
+            const splitBtn = menu.closest('.pr-split-btn');
+            const trigger = splitBtn
+                ? splitBtn.querySelector(`[popovertarget="${CSS.escape(menu.id)}"]`)
+                : document.querySelector(`[popovertarget="${CSS.escape(menu.id)}"]`);
+            if (trigger) {
+                trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+            }
+            if (!isOpen || CSS.supports('position-area: block-start')) return;
+            const anchorRect = (splitBtn || trigger)?.getBoundingClientRect();
+            const menuRect = menu.getBoundingClientRect();
+            if (!anchorRect) return;
+            const gap = 6;
+            const pad = 8;
+            let top = anchorRect.top - menuRect.height - gap;
+            if (top < pad) {
+                top = Math.min(window.innerHeight - menuRect.height - pad, anchorRect.bottom + gap);
+            }
+            let left = anchorRect.right - menuRect.width;
+            left = Math.max(pad, Math.min(left, window.innerWidth - menuRect.width - pad));
+            menu.style.top = `${Math.max(pad, top)}px`;
+            menu.style.left = `${left}px`;
+        }, true);
+
         async function triggerReview(prKey, force = false, event = null) {
-            const btn = event ? event.currentTarget : null;
+            const btn = event instanceof Element ? event : (event ? event.currentTarget : null);
             if (btn) {
                 setButtonLoading(btn, true, force ? '<span class="spinner"></span>Forcing...' : '<span class="spinner"></span>Starting...');
             }
