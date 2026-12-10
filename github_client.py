@@ -11,7 +11,7 @@ import urllib.request
 import urllib.response
 import urllib.error
 import urllib.parse
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Set, Tuple
 
 logger = logging.getLogger("github_client")
 
@@ -223,6 +223,7 @@ class GitHubClient:
         pr_number: int,
         username: str,
         keep_review_id: Optional[int] = None,
+        keep_comment_ids: Optional[Set[int]] = None,
     ) -> int:
         """Resolve older unresolved review threads authored by this account.
 
@@ -248,6 +249,7 @@ class GitHubClient:
                       isResolved
                       comments(first: 100) {
                         nodes {
+                          databaseId
                           author { login }
                           pullRequestReview { databaseId }
                         }
@@ -286,7 +288,11 @@ class GitHubClient:
                         (comment.get("pullRequestReview") or {}).get("databaseId") == keep_review_id
                         for comment in comments
                     )
-                    if authored_by_user and not includes_new_review:
+                    includes_preserved_comment = bool(keep_comment_ids) and any(
+                        comment.get("databaseId") in keep_comment_ids
+                        for comment in comments
+                    )
+                    if authored_by_user and not includes_new_review and not includes_preserved_comment:
                         resolved_result = self._request("POST", f"{GITHUB_API_BASE}/graphql", {
                             "query": mutation,
                             "variables": {"threadId": thread["id"]},

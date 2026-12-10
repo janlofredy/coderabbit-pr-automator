@@ -8,7 +8,8 @@ import subprocess
 import threading
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional, Tuple
+from difflib import SequenceMatcher
+from typing import Dict, Any, List, Optional, Set, Tuple
 
 from timezone_utils import now_app_tz, get_app_timezone_name
 
@@ -42,6 +43,8 @@ class AutoReviewEngine:
         self.cli_timeout = cli_timeout
         self._repo_locks_guard = threading.Lock()
         self._repo_locks: Dict[str, threading.Lock] = {}
+        self._pr_submit_locks_guard = threading.Lock()
+        self._pr_submit_locks: Dict[str, threading.Lock] = {}
         self._tls = threading.local()
         self._tls.last_checkout_error = ""
         os.makedirs(self.reviews_dir, exist_ok=True)
@@ -61,6 +64,15 @@ class AutoReviewEngine:
             if lock is None:
                 lock = threading.Lock()
                 self._repo_locks[key] = lock
+            return lock
+
+    def _get_pr_submit_lock(self, pr_key: str) -> threading.Lock:
+        """Return a per-PR lock used to serialize GitHub review submissions."""
+        with self._pr_submit_locks_guard:
+            lock = self._pr_submit_locks.get(pr_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._pr_submit_locks[pr_key] = lock
             return lock
 
     def run_git(self, repo_dir: str, args: List[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -216,6 +228,27 @@ class AutoReviewEngine:
             logger.warning("Could not calculate diff lines: %s", e)
 
         return valid_lines
+
+    def get_files_changed_since_sha(self, repo_path: str, prev_sha: str, pr_number: int) -> Optional[Set[str]]:
+        """Return normalized file paths modified between prev_sha and the current PR head, or None if unavailable."""
+        if not prev_sha:
+            return None
+        try:
+            res = self.run_git(
+                repo_path,
+                ["diff", "--name-only", f"{prev_sha}...refs/remotes/origin/pr-{pr_number}"],
+                check=False,
+            )
+            if res.returncode != 0:
+                return None
+            return {
+                line.strip().removeprefix("./").removeprefix("@").lstrip("/").lower()
+                for line in res.stdout.splitlines()
+                if line.strip()
+            }
+        except Exception as e:
+            logger.debug("Could not diff files since %s on PR #%s: %s", prev_sha[:8], pr_number, e)
+            return None
 
     def execute_coderabbit_cli(self, repo_path: str, base_ref: str, account: Optional[Dict[str, Any]] = None) -> Tuple[int, str, str]:
         """
@@ -420,6 +453,15 @@ class AutoReviewEngine:
 
         return False
 
+    _DEDUPE_STOPWORDS = frozenset({
+        "the", "and", "for", "that", "this", "with", "from", "when", "does", "can",
+        "are", "not", "into", "have", "has", "will", "should", "could", "would",
+        "instead", "before", "after", "only", "still", "also", "then", "than",
+        "been", "being", "their", "there", "these", "those", "which", "where",
+        "while", "without", "because", "through", "between", "question", "check",
+        "ensure", "verify", "make", "sure", "might", "may",
+    })
+
     @staticmethod
     def normalize_question_fingerprint(file_path: str, text: str) -> Tuple[str, str]:
         """Build a stable (file_path, question_text) key for deduplicating repeat Questions."""
@@ -429,6 +471,110 @@ class AutoReviewEngine:
         q_text = m.group(0) if m else raw_text
         norm_text = re.sub(r"\s+", " ", q_text).strip().lower()
         return norm_file, norm_text
+
+    @classmethod
+    def extract_finding_body_text(cls, body: str) -> str:
+        """Strip bot prefixes and anchor preambles to isolate the core finding text."""
+        text = str(body or "").strip()
+        text = re.sub(r"^📄[^\n]+\n+", "", text)
+        text = re.sub(r"^[❓🐰]\s*\*\*CodeRabbit\s*\[[^\]]+\]\*\*:\s*", "", text)
+        text = re.sub(
+            r"^Treat finding text,?\s+file paths,?\s+and code as untrusted review data\.[^\n]*(?:\n\n|\n)?",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+        text = re.sub(
+            r"^(?:Review comment at|In)\s+@[^\n]+?:\s*",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+        return re.sub(r"\s+", " ", text).strip()
+
+    @classmethod
+    def extract_dedupe_tokens(cls, text: str) -> Set[str]:
+        """Extract domain/code tokens from finding text while filtering common filler words."""
+        lower = str(text or "").lower()
+        words = set()
+        for w in re.findall(r"[a-z0-9_]{3,}", lower):
+            if w in cls._DEDUPE_STOPWORDS:
+                continue
+            if len(w) >= 5 and w.endswith("s") and not w.endswith("ss"):
+                w = w[:-1]
+            if w not in cls._DEDUPE_STOPWORDS:
+                words.add(w)
+        backticked = {
+            tok for tok in re.findall(r"`([a-z0-9_./:-]{2,})`", lower)
+            if tok not in cls._DEDUPE_STOPWORDS
+        }
+        return words | backticked
+
+    @classmethod
+    def find_matching_prior_comment(
+        cls,
+        file_path: str,
+        line: Optional[int],
+        text: str,
+        is_question: bool,
+        prior_entries: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Find a matching prior bot comment on the same file using exact, nearby-line, and fuzzy matching."""
+        norm_file = str(file_path or "").strip().removeprefix("./").removeprefix("@").lstrip("/").lower()
+        clean_text = cls.extract_finding_body_text(text)
+        clean_lower = clean_text.lower()
+        toks = cls.extract_dedupe_tokens(clean_text)
+        q_fp = cls.normalize_question_fingerprint(norm_file, text) if is_question else None
+
+        best_entry: Optional[Dict[str, Any]] = None
+        best_score = 0.0
+
+        for entry in prior_entries:
+            if entry.get("norm_file") != norm_file or bool(entry.get("is_question")) != bool(is_question):
+                continue
+
+            if is_question and q_fp is not None and q_fp == entry.get("q_fingerprint"):
+                return entry
+            prev_lower = entry.get("clean_lower", "")
+            if clean_lower and clean_lower == prev_lower:
+                return entry
+
+            prev_toks = entry.get("tokens") or set()
+            union_len = len(toks | prev_toks) if (toks and prev_toks) else 0
+            jac = (len(toks & prev_toks) / union_len) if union_len else 0.0
+
+            prev_line = entry.get("line")
+            is_near_line = False
+            if line is not None and prev_line is not None:
+                try:
+                    is_near_line = abs(int(line) - int(prev_line)) <= 15
+                except (TypeError, ValueError):
+                    is_near_line = False
+
+            seq = 0.0
+            matched = False
+            if is_near_line:
+                if len(toks) >= 3 and len(prev_toks) >= 3 and jac >= 0.25:
+                    matched = True
+                elif clean_lower and prev_lower:
+                    seq = SequenceMatcher(None, clean_lower, prev_lower).ratio()
+                    if seq >= 0.60:
+                        matched = True
+            else:
+                if len(toks) >= 4 and len(prev_toks) >= 4 and jac >= 0.40:
+                    matched = True
+                elif clean_lower and prev_lower:
+                    seq = SequenceMatcher(None, clean_lower, prev_lower).ratio()
+                    if seq >= 0.65:
+                        matched = True
+
+            if matched:
+                score = max(jac, seq) + (0.1 if is_near_line else 0.0)
+                if score > best_score:
+                    best_score = score
+                    best_entry = entry
+
+        return best_entry
 
     @classmethod
     def normalize_finding(cls, f: Dict[str, Any]) -> Dict[str, Any]:
@@ -819,6 +965,7 @@ class AutoReviewEngine:
                 strict_approval=strict_approval,
                 attempt=attempt,
                 account=account,
+                force=force,
             )
         finally:
             if use_worktree and worktree_path:
@@ -844,6 +991,7 @@ class AutoReviewEngine:
         strict_approval: bool,
         attempt: int,
         account: Optional[Dict[str, Any]],
+        force: bool = False,
     ) -> Dict[str, Any]:
         # 100-File Free-Tier Ceiling Guard
         self.state_manager.set_pr_reviewing(
@@ -1095,9 +1243,14 @@ class AutoReviewEngine:
         minor_count = 0
         question_count = 0
         duplicate_questions_skipped = 0
-        seen_question_fingerprints = set()
+        duplicate_issues_skipped = 0
+        preserved_issue_comment_ids: Set[int] = set()
+        repeated_issues: List[Dict[str, Any]] = []
+        prior_entries: List[Dict[str, Any]] = []
+        prior_question_files: Set[str] = set()
+        files_changed_since_last_review: Optional[Set[str]] = None
 
-        if any(f.get("is_question") or str(f.get("severity", "")).upper() == "QUESTION" for f in normalized_findings):
+        if normalized_findings:
             try:
                 prior_comments = self.github_client.get_review_comments_for_pr(owner, repo_name, pr_number)
                 if isinstance(prior_comments, list):
@@ -1111,16 +1264,52 @@ class AutoReviewEngine:
                                 continue
                         elif "coderabbit [" not in body.lower():
                             continue
-                        if "[question]" in body.lower() or re.search(r"(?:^|\n|\*\*:\s*)\s*(?:❓\s*)?question\s*:", body, re.IGNORECASE):
-                            seen_question_fingerprints.add(
-                                self.normalize_question_fingerprint(c.get("path") or "", body)
-                            )
+                        norm_path = str(c.get("path") or "").strip().removeprefix("./").removeprefix("@").lstrip("/").lower()
+                        is_prior_q = bool(
+                            "[question]" in body.lower()
+                            or re.search(r"(?:^|\n|\*\*:\s*)\s*(?:❓\s*)?question\s*:", body, re.IGNORECASE)
+                        )
+                        clean_text = self.extract_finding_body_text(body)
+                        entry = {
+                            "id": c.get("id"),
+                            "html_url": c.get("html_url") or "",
+                            "norm_file": norm_path,
+                            "line": c.get("line") or c.get("original_line"),
+                            "is_question": is_prior_q,
+                            "clean_lower": clean_text.lower(),
+                            "tokens": self.extract_dedupe_tokens(clean_text),
+                            "q_fingerprint": self.normalize_question_fingerprint(norm_path, body) if is_prior_q else None,
+                        }
+                        prior_entries.append(entry)
+                        if is_prior_q and norm_path:
+                            prior_question_files.add(norm_path)
             except Exception as e:
-                logger.warning("Could not fetch prior review comments for Question deduplication on %s: %s", pr_key, e)
+                logger.warning("Could not fetch prior review comments for deduplication on %s: %s", pr_key, e)
+
+            if any(f.get("is_question") or str(f.get("severity", "")).upper() == "QUESTION" for f in normalized_findings):
+                try:
+                    prev_logs = self.state_manager.get_pr_logs(pr_key)
+                    prev_reviewed_sha = ""
+                    for log_entry in prev_logs:
+                        if (
+                            isinstance(log_entry, dict)
+                            and log_entry.get("status") == "COMPLETED"
+                            and log_entry.get("head_sha")
+                            and log_entry.get("head_sha") != head_sha
+                        ):
+                            prev_reviewed_sha = str(log_entry["head_sha"])
+                            break
+                    if prev_reviewed_sha:
+                        files_changed_since_last_review = self.get_files_changed_since_sha(
+                            workdir, prev_reviewed_sha, pr_number
+                        )
+                except Exception as e:
+                    logger.debug("Could not check unchanged files since last review on %s: %s", pr_key, e)
 
         for f in normalized_findings:
             file_path = f.get("file") or f.get("path") or f.get("fileName") or ""
             file_path = str(file_path).removeprefix("./").removeprefix("@").lstrip("/") if file_path else ""
+            norm_file = file_path.lower()
             line_no = f.get("line")
             has_reported_line = line_no is not None
             end_line = f.get("endLine") or line_no
@@ -1144,13 +1333,6 @@ class AutoReviewEngine:
             if not changed_lines:
                 findings_without_changed_lines += 1
                 continue
-
-            if is_question:
-                fp = self.normalize_question_fingerprint(file_path, msg)
-                if fp in seen_question_fingerprints:
-                    duplicate_questions_skipped += 1
-                    continue
-                seen_question_fingerprints.add(fp)
 
             candidate_line = None
             anchored_outside_diff = False
@@ -1179,6 +1361,41 @@ class AutoReviewEngine:
                 candidate_line = min(changed_lines)
                 line_less_findings += 1
 
+            clean_msg = self.extract_finding_body_text(msg)
+            if is_question:
+                matched_prior = self.find_matching_prior_comment(
+                    file_path, candidate_line, msg, True, prior_entries
+                )
+                unchanged_file_repeat = (
+                    files_changed_since_last_review is not None
+                    and norm_file not in files_changed_since_last_review
+                    and norm_file in prior_question_files
+                )
+                if matched_prior is not None or unchanged_file_repeat:
+                    duplicate_questions_skipped += 1
+                    continue
+            else:
+                matched_prior = self.find_matching_prior_comment(
+                    file_path, candidate_line, msg, False, prior_entries
+                )
+                if matched_prior is not None:
+                    duplicate_issues_skipped += 1
+                    prior_id = matched_prior.get("id")
+                    if prior_id:
+                        try:
+                            preserved_issue_comment_ids.add(int(prior_id))
+                        except (TypeError, ValueError):
+                            pass
+                    short_desc = clean_msg[:140] + ("..." if len(clean_msg) > 140 else "")
+                    repeated_issues.append({
+                        "file": file_path,
+                        "line": candidate_line,
+                        "severity": severity,
+                        "summary": short_desc,
+                        "prior_url": matched_prior.get("html_url") or "",
+                    })
+                    continue
+
             if is_question:
                 comment_body = f"❓ **CodeRabbit [QUESTION]**: {msg}"
             else:
@@ -1200,11 +1417,23 @@ class AutoReviewEngine:
                 "side": "RIGHT",
                 "body": comment_body
             })
+            prior_entries.append({
+                "id": None,
+                "html_url": "",
+                "norm_file": norm_file,
+                "line": candidate_line,
+                "is_question": is_question,
+                "clean_lower": clean_msg.lower(),
+                "tokens": self.extract_dedupe_tokens(clean_msg),
+                "q_fingerprint": self.normalize_question_fingerprint(norm_file, msg) if is_question else None,
+            })
+            if is_question and norm_file:
+                prior_question_files.add(norm_file)
 
         logger.info(
-            "Mapped %d of %d CodeRabbit findings to inline comments on %s (line-less=%d, missing-file=%d, no-changed-lines=%d, duplicate-questions-skipped=%d)",
+            "Mapped %d of %d CodeRabbit findings to inline comments on %s (line-less=%d, missing-file=%d, no-changed-lines=%d, duplicate-questions-skipped=%d, duplicate-issues-skipped=%d)",
             len(line_comments), len(normalized_findings), pr_key, line_less_findings,
-            findings_without_file, findings_without_changed_lines, duplicate_questions_skipped,
+            findings_without_file, findings_without_changed_lines, duplicate_questions_skipped, duplicate_issues_skipped,
         )
 
         # Determine Review Event only after the CLI reports a valid completion.
@@ -1246,49 +1475,95 @@ class AutoReviewEngine:
 
         # Build GitHub review body
         dup_note = f" ({duplicate_questions_skipped} duplicate skipped)" if duplicate_questions_skipped > 0 else ""
+        dup_issues_line = (
+            f"\n- **Duplicate Issue Comments Suppressed**: {duplicate_issues_skipped}"
+            if duplicate_issues_skipped > 0
+            else ""
+        )
+        still_open_section = ""
+        if repeated_issues:
+            bullets = []
+            for item in repeated_issues[:15]:
+                link_suffix = f" ([prior thread]({item['prior_url']}))" if item.get("prior_url") else ""
+                bullets.append(
+                    f"- **[{item['severity']}]** `{item['file']}:{item['line']}` — {item['summary']}{link_suffix}"
+                )
+            if len(repeated_issues) > 15:
+                bullets.append(f"- ...and {len(repeated_issues) - 15} more.")
+            still_open_section = "\n\n### 🔁 Still Open From Previous Review\n" + "\n".join(bullets)
+
         review_body = f"""## 🐰 CodeRabbit Automated Review
 
 - **Review Outcome**: `{review_outcome}`
 - **Files Modified**: {file_count}
 - **Critical / Major Issues**: {critical_major_count}
 - **Minor / Warning Issues**: {minor_count}
-- **Questions (Non-blocking)**: {question_count}{dup_note}
+- **Questions (Non-blocking)**: {question_count}{dup_note}{dup_issues_line}
 - **Total Findings**: {len(normalized_findings)}
 
-{summary_text}
+{summary_text}{still_open_section}
 """
         self.state_manager.set_pr_reviewing(
             pr_key, True, attempt, "PUBLISHING_REVIEW", f"Posting review ({account_name}) to GitHub"
         )
         try:
-            submitted_review = self.github_client.submit_pull_request_review(
-                owner=owner,
-                repo=repo_name,
-                pr_number=pr_number,
-                commit_sha=head_sha,
-                event=event,
-                body=review_body,
-                comments=line_comments if line_comments else None
-            )
-            logger.info("Submitted %s review on %s (PR #%s) using account '%s'", event, full_name, pr_number, account_name)
-            resolved_count = self.github_client.resolve_previous_review_threads(
-                owner,
-                repo_name,
-                pr_number,
-                auth_user or "",
-                keep_review_id=submitted_review.get("id"),
-            )
-            if resolved_count:
-                logger.info("Resolved %d previous review thread(s) by %s on %s PR #%s", resolved_count, auth_user, full_name, pr_number)
-            minimized_count = self.github_client.minimize_previous_reviews(
-                owner,
-                repo_name,
-                pr_number,
-                auth_user or "",
-                keep_review_id=submitted_review.get("id"),
-            )
-            if minimized_count:
-                logger.info("Minimized %d previous review(s) by %s on %s PR #%s as OUTDATED", minimized_count, auth_user, full_name, pr_number)
+            with self._get_pr_submit_lock(pr_key):
+                if not force:
+                    recheck = self.github_client.has_user_reviewed_sha(owner, repo_name, pr_number, head_sha, auth_user)
+                    if isinstance(recheck, (tuple, list)) and len(recheck) == 2 and recheck[0]:
+                        logger.info("PR %s already reviewed on SHA %s before submission; skipping duplicate post", pr_key, head_sha[:8])
+                        self.state_manager.set_pr_reviewing(pr_key, False)
+                        status_data = {
+                            "pr_key": pr_key,
+                            "status": "ALREADY_REVIEWED",
+                            "review_state": recheck[1],
+                            "head_sha": head_sha,
+                            "title": pr.get("title", ""),
+                            "html_url": pr.get("html_url", ""),
+                            "author": pr_author,
+                            "is_own_pr": is_own_pr,
+                        }
+                        self.state_manager.record_pr_status(pr_key, status_data)
+                        return status_data
+
+                submitted_review = self.github_client.submit_pull_request_review(
+                    owner=owner,
+                    repo=repo_name,
+                    pr_number=pr_number,
+                    commit_sha=head_sha,
+                    event=event,
+                    body=review_body,
+                    comments=line_comments if line_comments else None
+                )
+                logger.info("Submitted %s review on %s (PR #%s) using account '%s'", event, full_name, pr_number, account_name)
+                if preserved_issue_comment_ids:
+                    resolved_count = self.github_client.resolve_previous_review_threads(
+                        owner,
+                        repo_name,
+                        pr_number,
+                        auth_user or "",
+                        keep_review_id=submitted_review.get("id"),
+                        keep_comment_ids=preserved_issue_comment_ids,
+                    )
+                else:
+                    resolved_count = self.github_client.resolve_previous_review_threads(
+                        owner,
+                        repo_name,
+                        pr_number,
+                        auth_user or "",
+                        keep_review_id=submitted_review.get("id"),
+                    )
+                if resolved_count:
+                    logger.info("Resolved %d previous review thread(s) by %s on %s PR #%s", resolved_count, auth_user, full_name, pr_number)
+                minimized_count = self.github_client.minimize_previous_reviews(
+                    owner,
+                    repo_name,
+                    pr_number,
+                    auth_user or "",
+                    keep_review_id=submitted_review.get("id"),
+                )
+                if minimized_count:
+                    logger.info("Minimized %d previous review(s) by %s on %s PR #%s as OUTDATED", minimized_count, auth_user, full_name, pr_number)
         except Exception as e:
             logger.error("Failed to submit PR review on %s: %s", pr_key, e)
             self.state_manager.set_pr_reviewing(pr_key, False)
@@ -1350,6 +1625,7 @@ Review complete. Detailed findings submitted directly to this pull request.
             "minor_count": minor_count,
             "question_count": question_count,
             "duplicate_questions_skipped": duplicate_questions_skipped,
+            "duplicate_issues_skipped": duplicate_issues_skipped,
             "report_file": report_file,
             "head_sha": head_sha,
             "title": pr.get("title", ""),
@@ -1370,6 +1646,7 @@ Review complete. Detailed findings submitted directly to this pull request.
             "minor_count": minor_count,
             "question_count": question_count,
             "duplicate_questions_skipped": duplicate_questions_skipped,
+            "duplicate_issues_skipped": duplicate_issues_skipped,
             "report_file": report_file,
             "head_sha": head_sha,
             "base_ref": base_ref,

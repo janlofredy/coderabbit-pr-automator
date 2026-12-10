@@ -618,6 +618,7 @@ Review complete. Detailed findings submitted directly to this pull request."""
     def test_real_major_bug_with_question_mark_still_requests_changes(self):
         self.gh_client.get_username.return_value = "coderabbit-bot"
         self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.get_review_comments_for_pr.return_value = []
         self.gh_client.create_or_update_comment.return_value = {"id": 921}
         self.gh_client.submit_pull_request_review.return_value = {"id": 922}
 
@@ -650,7 +651,7 @@ Review complete. Detailed findings submitted directly to this pull request."""
         self.assertEqual(res["review_outcome"], "CHANGES_REQUESTED")
         self.assertEqual(res["critical_major_count"], 1)
         self.assertEqual(res["question_count"], 0)
-        self.gh_client.get_review_comments_for_pr.assert_not_called()
+        self.gh_client.get_review_comments_for_pr.assert_called_once_with("owner", "my-repo", 22)
 
     def test_duplicate_question_skipped_on_followup_commit(self):
         self.gh_client.get_username.return_value = "coderabbit-bot"
@@ -730,6 +731,289 @@ Review complete. Detailed findings submitted directly to this pull request."""
         self.assertTrue(finding["is_question"])
         self.assertEqual(finding["severity"], "QUESTION")
         self.assertEqual(finding["original_severity"], "MAJOR")
+
+    def test_reworded_question_same_file_nearby_line_is_deduplicated(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.create_or_update_comment.return_value = {"id": 941}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 942}
+        self.gh_client.get_review_comments_for_pr.return_value = [
+            {
+                "id": 5001,
+                "user": {"login": "coderabbit-bot"},
+                "path": "app/Services/Leave/Drafts/DraftCleanup.php",
+                "line": 67,
+                "body": "❓ **CodeRabbit [QUESTION]**: Question: Can these Manila cutoffs delete UTC-stored drafts one calendar day early? The inspected Laravel source formats date bindings without converting their timezone.",
+            }
+        ]
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 24,
+            "title": "Reworded question dedupe",
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-draft-cleanup", "sha": "d11223344"},
+            "html_url": "https://github.com/owner/my-repo/pull/24",
+        }
+
+        cli_output = (
+            '{"findings": [{"file": "app/Services/Leave/Drafts/DraftCleanup.php", "line": 67, "severity": "MAJOR", '
+            '"message": "Question: If `updated_at` uses UTC storage, can this Manila cutoff delete a draft one calendar day early? '
+            'For the December 2 run, a draft updated on November 1 at 20:00 UTC was touched on November 2."}], '
+            '"summary": "Checked draft cleanup."}'
+        )
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={"app/Services/Leave/Drafts/DraftCleanup.php": {67}}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, cli_output, "")):
+            res = self.engine.review_single_pr(repo_info, pr)
+
+        self.assertEqual(res["event"], "APPROVE")
+        self.assertEqual(res["question_count"], 1)
+        self.assertEqual(res["duplicate_questions_skipped"], 1)
+        review_kwargs = self.gh_client.submit_pull_request_review.call_args[1]
+        self.assertIsNone(review_kwargs["comments"])
+
+    def test_question_on_unchanged_file_since_last_reviewed_sha_suppressed(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.create_or_update_comment.return_value = {"id": 951}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 952}
+        self.state_mgr.record_pr_log("owner/my-repo#25", {
+            "status": "COMPLETED",
+            "review_outcome": "APPROVED",
+            "head_sha": "prevsha111",
+        })
+        self.gh_client.get_review_comments_for_pr.return_value = [
+            {
+                "id": 5002,
+                "user": {"login": "coderabbit-bot"},
+                "path": "app/Untouched.php",
+                "line": 10,
+                "body": "❓ **CodeRabbit [QUESTION]**: Question: Does this earlier check handle null?",
+            }
+        ]
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 25,
+            "title": "Unchanged file question suppression",
+            "changed_files": 2,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-unchanged", "sha": "newsha222"},
+            "html_url": "https://github.com/owner/my-repo/pull/25",
+        }
+
+        cli_output = (
+            '{"findings": ['
+            '{"file": "app/Untouched.php", "line": 40, "severity": "MAJOR", '
+            '"message": "Question: Completely different wording about transaction isolation in untouched file?"}, '
+            '{"file": "app/Modified.php", "line": 12, "severity": "MAJOR", '
+            '"message": "Question: New question on modified file?"}'
+            '], "summary": "Checked two files."}'
+        )
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=2), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={
+                 "app/Untouched.php": {40},
+                 "app/Modified.php": {12},
+             }), \
+             patch.object(self.engine, "get_files_changed_since_sha", return_value={"app/modified.php"}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, cli_output, "")):
+            res = self.engine.review_single_pr(repo_info, pr)
+
+        self.assertEqual(res["question_count"], 2)
+        self.assertEqual(res["duplicate_questions_skipped"], 1)
+        comments = self.gh_client.submit_pull_request_review.call_args[1]["comments"]
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(comments[0]["path"], "app/Modified.php")
+
+    def test_reworded_major_issue_deduplicated_preserves_thread_and_blocks(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.create_or_update_comment.return_value = {"id": 961}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 962}
+        self.gh_client.get_review_comments_for_pr.return_value = [
+            {
+                "id": 7771,
+                "html_url": "https://github.com/owner/my-repo/pull/26#discussion_r7771",
+                "user": {"login": "coderabbit-bot"},
+                "path": "app/Services/Attendance/AbsenceSuppressionResolver.php",
+                "line": 120,
+                "body": "🐰 **CodeRabbit [MAJOR]**: **Pass the approved time-off collection to `holidayOrLeave()`.** If a date has no closing holiday or approved leave, `holidayOrLeave()` reads `$timeOffDays` and fails.",
+            }
+        ]
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 26,
+            "title": "Reworded major issue dedupe",
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-major-dedupe", "sha": "e11223344"},
+            "html_url": "https://github.com/owner/my-repo/pull/26",
+        }
+
+        cli_output = (
+            '{"findings": [{"file": "app/Services/Attendance/AbsenceSuppressionResolver.php", "line": 120, "severity": "MAJOR", '
+            '"message": "**Pass approved time off into `holidayOrLeave()`.** On a date with no closing holiday or approved leave, `holidayOrLeave()` reaches `$timeOffDays->get()`."}], '
+            '"summary": "Issue remains open."}'
+        )
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={"app/Services/Attendance/AbsenceSuppressionResolver.php": {120}}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, cli_output, "")):
+            res = self.engine.review_single_pr(repo_info, pr)
+
+        self.assertEqual(res["event"], "REQUEST_CHANGES")
+        self.assertEqual(res["review_outcome"], "CHANGES_REQUESTED")
+        self.assertEqual(res["critical_major_count"], 1)
+        self.assertEqual(res["duplicate_issues_skipped"], 1)
+        review_kwargs = self.gh_client.submit_pull_request_review.call_args[1]
+        self.assertIsNone(review_kwargs["comments"])
+        self.assertIn("Still Open From Previous Review", review_kwargs["body"])
+        self.assertIn("https://github.com/owner/my-repo/pull/26#discussion_r7771", review_kwargs["body"])
+        self.gh_client.resolve_previous_review_threads.assert_called_once_with(
+            "owner", "my-repo", 26, "coderabbit-bot", keep_review_id=962, keep_comment_ids={7771}
+        )
+
+    def test_prior_question_does_not_suppress_major_issue_on_same_line(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.create_or_update_comment.return_value = {"id": 971}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 972}
+        self.gh_client.get_review_comments_for_pr.return_value = [
+            {
+                "id": 7781,
+                "user": {"login": "coderabbit-bot"},
+                "path": "app/Service.php",
+                "line": 30,
+                "body": "❓ **CodeRabbit [QUESTION]**: Question: Can `calculatePay()` receive null `$employee` here?",
+            }
+        ]
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 27,
+            "title": "Cross-category isolation",
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-cross-cat", "sha": "f11223344"},
+            "html_url": "https://github.com/owner/my-repo/pull/27",
+        }
+
+        cli_output = (
+            '{"findings": [{"file": "app/Service.php", "line": 30, "severity": "MAJOR", '
+            '"message": "`calculatePay()` crashes when `$employee` is null."}], '
+            '"summary": "Major issue found."}'
+        )
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={"app/Service.php": {30}}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, cli_output, "")):
+            res = self.engine.review_single_pr(repo_info, pr)
+
+        self.assertEqual(res["duplicate_issues_skipped"], 0)
+        self.assertEqual(len(self.gh_client.submit_pull_request_review.call_args[1]["comments"]), 1)
+
+    def test_pre_submit_guard_skips_concurrent_duplicate_sha_review(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.side_effect = [(False, None), (True, "COMMENTED")]
+        self.gh_client.get_review_comments_for_pr.return_value = []
+        self.gh_client.create_or_update_comment.return_value = {"id": 981}
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 28,
+            "title": "Concurrent SHA guard",
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-concurrent", "sha": "g11223344"},
+            "html_url": "https://github.com/owner/my-repo/pull/28",
+        }
+
+        cli_output = '{"findings": [], "summary": "Clean."}'
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, cli_output, "")):
+            res = self.engine.review_single_pr(repo_info, pr, force=False)
+
+        self.assertEqual(res["status"], "ALREADY_REVIEWED")
+        self.assertEqual(res["review_state"], "COMMENTED")
+        self.gh_client.submit_pull_request_review.assert_not_called()
+
+    def test_resolve_previous_review_threads_preserves_keep_comment_ids(self):
+        real_gh_client = GitHubClient(token="fake-token")
+        real_gh_client.get_pr = MagicMock(return_value={"node_id": "PR_node_123"})
+        graphql_calls = []
+
+        def fake_request(method, url, payload=None):
+            graphql_calls.append(payload)
+            if "reviewThreads" in payload["query"]:
+                return {
+                    "data": {
+                        "node": {
+                            "reviewThreads": {
+                                "nodes": [
+                                    {
+                                        "id": "THREAD_KEEP",
+                                        "isResolved": False,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "databaseId": 7771,
+                                                    "author": {"login": "coderabbit-bot"},
+                                                    "pullRequestReview": {"databaseId": 100},
+                                                }
+                                            ]
+                                        },
+                                    },
+                                    {
+                                        "id": "THREAD_RESOLVE",
+                                        "isResolved": False,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "databaseId": 7772,
+                                                    "author": {"login": "coderabbit-bot"},
+                                                    "pullRequestReview": {"databaseId": 100},
+                                                }
+                                            ]
+                                        },
+                                    },
+                                ],
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            }
+                        }
+                    }
+                }
+            return {"data": {"resolveReviewThread": {"thread": {"id": payload["variables"]["threadId"], "isResolved": True}}}}
+
+        real_gh_client._request = MagicMock(side_effect=fake_request)
+        resolved = real_gh_client.resolve_previous_review_threads(
+            "owner", "my-repo", 29, "coderabbit-bot", keep_review_id=200, keep_comment_ids={7771}
+        )
+
+        self.assertEqual(resolved, 1)
+        mutations = [c["variables"]["threadId"] for c in graphql_calls if "resolveReviewThread" in c["query"]]
+        self.assertEqual(mutations, ["THREAD_RESOLVE"])
 
 if __name__ == "__main__":
     unittest.main()
