@@ -255,19 +255,19 @@ class AutoReviewEngine:
         repo_path: str,
         base_ref: str,
         account: Optional[Dict[str, Any]] = None,
-        strict_approval: bool = True,
+        nitpick_mode: bool = True,
     ) -> Tuple[int, str, str]:
         """
         Executes CodeRabbit CLI in agent mode.
         If account is provided, configures credentials/profile for that account.
-        Uses assertive (nitpick) config when strict_approval is True, and chill config when False.
+        Uses assertive (nitpick) config when nitpick_mode is True, and chill config when False.
         Returns: (returncode, stdout, stderr)
         """
         cmd = ["coderabbit", "review", "--agent", "--base", base_ref]
 
         app_dir = os.path.dirname(os.path.abspath(__file__))
-        profile_mode = "assertive/nitpick" if strict_approval else "chill"
-        if strict_approval:
+        profile_mode = "assertive/nitpick" if nitpick_mode else "chill"
+        if nitpick_mode:
             config_paths = [
                 "/app/.coderabbit.yaml",
                 os.path.join(repo_path, ".coderabbit.yaml"),
@@ -858,6 +858,7 @@ class AutoReviewEngine:
         max_files_limit = config.get("max_files_limit", 100)
         auto_approve = config.get("auto_approve", True)
         strict_approval = config.get("strict_approval", True)
+        nitpick_mode = config.get("nitpick_mode", True)
 
         accounts = config.get("coderabbit_accounts", [])
         if account is None and accounts:
@@ -980,6 +981,7 @@ class AutoReviewEngine:
                 max_files_limit=max_files_limit,
                 auto_approve=auto_approve,
                 strict_approval=strict_approval,
+                nitpick_mode=nitpick_mode,
                 attempt=attempt,
                 account=account,
                 force=force,
@@ -1009,6 +1011,7 @@ class AutoReviewEngine:
         attempt: int,
         account: Optional[Dict[str, Any]],
         force: bool = False,
+        nitpick_mode: bool = True,
     ) -> Dict[str, Any]:
         # 100-File Free-Tier Ceiling Guard
         self.state_manager.set_pr_reviewing(
@@ -1071,7 +1074,7 @@ class AutoReviewEngine:
         )
         start_time = time.time()
         retcode, stdout, stderr = self.execute_coderabbit_cli(
-            workdir, base_ref, account=account, strict_approval=strict_approval
+            workdir, base_ref, account=account, nitpick_mode=nitpick_mode
         )
         elapsed = time.time() - start_time
         combined_output = f"{stdout}\n{stderr}"

@@ -280,6 +280,13 @@ class TestDashboardBackend(unittest.TestCase):
             res = json.loads(resp.read().decode())
             self.assertIn("strict_approval", res)
 
+        # 5b. Test POST /api/nitpick-mode/toggle
+        req = urllib.request.Request(f"{base_url}/api/nitpick-mode/toggle", data=b"{}", method="POST")
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.status, 200)
+            res = json.loads(resp.read().decode())
+            self.assertIn("nitpick_mode", res)
+
         # 6. Test GET /api/config
         with urllib.request.urlopen(f"{base_url}/api/config") as resp:
             self.assertEqual(resp.status, 200)
@@ -288,6 +295,7 @@ class TestDashboardBackend(unittest.TestCase):
             self.assertIn("max_files_limit", cfg_res)
             self.assertIn("auto_approve", cfg_res)
             self.assertIn("strict_approval", cfg_res)
+            self.assertIn("nitpick_mode", cfg_res)
 
         # 8. Test GET /pr-details
         with urllib.request.urlopen(f"{base_url}/pr-details?pr_key=owner/repo1%23101") as resp:

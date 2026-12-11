@@ -553,6 +553,7 @@ class DashboardBackend:
             "config": self.config_manager.build_settings_dict(config, token_configured),
             "service_enabled": config.get("service_enabled", True),
             "strict_approval": config.get("strict_approval", True),
+            "nitpick_mode": config.get("nitpick_mode", True),
             "last_run": snap["last_run_timestamp"],
             "timezone": get_app_timezone_name(),
             "total_reviews_count": snap["total_reviews_count"],
@@ -1130,6 +1131,20 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             new_state = backend.config_manager.set_strict_approval(enabled)
             self._set_headers(200)
             self.wfile.write(json.dumps({"strict_approval": new_state}).encode("utf-8"))
+            return
+
+        if path == "/api/nitpick-mode/toggle":
+            current = backend.config_manager.is_nitpick_mode()
+            new_state = backend.config_manager.set_nitpick_mode(not current)
+            self._set_headers(200)
+            self.wfile.write(json.dumps({"nitpick_mode": new_state}).encode("utf-8"))
+            return
+
+        if path == "/api/nitpick-mode":
+            enabled = data.get("enabled", data.get("nitpick_mode", True))
+            new_state = backend.config_manager.set_nitpick_mode(enabled)
+            self._set_headers(200)
+            self.wfile.write(json.dumps({"nitpick_mode": new_state}).encode("utf-8"))
             return
 
         if path == "/api/repos/toggle":

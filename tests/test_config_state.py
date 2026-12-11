@@ -14,7 +14,7 @@ class TestConfigAndStateManager(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
-        for key in ["REPOSITORIES", "POLL_INTERVAL_SECONDS", "MAX_FILES_LIMIT", "AUTO_APPROVE", "STRICT_APPROVAL"]:
+        for key in ["REPOSITORIES", "POLL_INTERVAL_SECONDS", "MAX_FILES_LIMIT", "AUTO_APPROVE", "STRICT_APPROVAL", "NITPICK_MODE"]:
             os.environ.pop(key, None)
 
     def test_config_initialization(self):
@@ -141,6 +141,17 @@ class TestConfigAndStateManager(unittest.TestCase):
         mgr.set_strict_approval(True)
         self.assertTrue(mgr.is_strict_approval())
 
+    def test_nitpick_mode_config(self):
+        mgr = ConfigManager(config_path=self.config_path, repos_base_dir=self.repos_dir)
+        # Default should be True
+        self.assertTrue(mgr.is_nitpick_mode())
+        # Toggle to False
+        mgr.set_nitpick_mode(False)
+        self.assertFalse(mgr.is_nitpick_mode())
+        # Toggle back to True
+        mgr.set_nitpick_mode(True)
+        self.assertTrue(mgr.is_nitpick_mode())
+
     def test_runtime_settings_update(self):
         mgr = ConfigManager(config_path=self.config_path, repos_base_dir=self.repos_dir)
         settings = mgr.get_settings()
@@ -148,18 +159,21 @@ class TestConfigAndStateManager(unittest.TestCase):
         self.assertEqual(settings["max_files_limit"], 100)
         self.assertTrue(settings["auto_approve"])
         self.assertTrue(settings["strict_approval"])
+        self.assertTrue(settings["nitpick_mode"])
 
         # Update settings at runtime
         updated = mgr.update_settings({
             "poll_interval_seconds": 300,
             "max_files_limit": 50,
             "auto_approve": False,
-            "strict_approval": False
+            "strict_approval": False,
+            "nitpick_mode": False
         })
         self.assertEqual(updated["poll_interval_seconds"], 300)
         self.assertEqual(updated["max_files_limit"], 50)
         self.assertFalse(updated["auto_approve"])
         self.assertFalse(updated["strict_approval"])
+        self.assertFalse(updated["nitpick_mode"])
 
     def test_pr_logs_persistence(self):
         sm = StateManager(state_path=self.state_path)

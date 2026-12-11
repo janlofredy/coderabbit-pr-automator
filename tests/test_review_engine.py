@@ -213,11 +213,9 @@ class TestReviewEngine(unittest.TestCase):
              patch.object(self.engine, "checkout_pr", return_value=True), \
              patch.object(self.engine, "count_changed_files", return_value=2), \
              patch.object(self.engine, "get_valid_diff_lines", return_value={"main.py": [10]}), \
-             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, minor_output, "")) as mock_cli:
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, minor_output, "")):
 
             res = self.engine.review_single_pr(repo_info, pr)
-
-        self.assertTrue(mock_cli.call_args.kwargs["strict_approval"])
 
         self.assertEqual(res["status"], "COMPLETED")
         self.assertEqual(res["event"], "COMMENT")
@@ -256,11 +254,9 @@ class TestReviewEngine(unittest.TestCase):
              patch.object(self.engine, "checkout_pr", return_value=True), \
              patch.object(self.engine, "count_changed_files", return_value=2), \
              patch.object(self.engine, "get_valid_diff_lines", return_value={}), \
-             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, minor_output, "")) as mock_cli:
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, minor_output, "")):
 
             res = self.engine.review_single_pr(repo_info, pr)
-
-        self.assertFalse(mock_cli.call_args.kwargs["strict_approval"])
 
         self.assertEqual(res["status"], "COMPLETED")
         self.assertEqual(res["event"], "APPROVE")
@@ -406,21 +402,52 @@ Review complete. Detailed findings submitted directly to this pull request."""
             call_env = mock_run.call_args[1]["env"]
             self.assertEqual(call_env.get("HOME"), "/custom/profile/home")
 
-    def test_cli_selects_profile_config_by_strict_approval(self):
+    def test_cli_selects_profile_config_by_nitpick_mode(self):
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=0, stdout='{"findings": []}', stderr="")
 
-            # Strict mode -> .coderabbit.yaml (assertive/nitpick)
-            self.engine.execute_coderabbit_cli("/fake/path", "main", strict_approval=True)
-            cmd_strict = mock_run.call_args[0][0]
-            cfg_strict = cmd_strict[cmd_strict.index("--config") + 1]
-            self.assertTrue(cfg_strict.endswith(".coderabbit.yaml"), f"Expected .coderabbit.yaml, got {cfg_strict}")
+            # Nitpick mode ON -> .coderabbit.yaml (assertive/nitpick)
+            self.engine.execute_coderabbit_cli("/fake/path", "main", nitpick_mode=True)
+            cmd_nitpick = mock_run.call_args[0][0]
+            cfg_nitpick = cmd_nitpick[cmd_nitpick.index("--config") + 1]
+            self.assertTrue(cfg_nitpick.endswith(".coderabbit.yaml"), f"Expected .coderabbit.yaml, got {cfg_nitpick}")
 
-            # Non-strict mode -> .coderabbit.chill.yaml (chill)
-            self.engine.execute_coderabbit_cli("/fake/path", "main", strict_approval=False)
+            # Nitpick mode OFF -> .coderabbit.chill.yaml (chill)
+            self.engine.execute_coderabbit_cli("/fake/path", "main", nitpick_mode=False)
             cmd_chill = mock_run.call_args[0][0]
             cfg_chill = cmd_chill[cmd_chill.index("--config") + 1]
             self.assertTrue(cfg_chill.endswith(".coderabbit.chill.yaml"), f"Expected .coderabbit.chill.yaml, got {cfg_chill}")
+
+    def test_nitpick_mode_is_independent_of_strict_approval(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.create_or_update_comment.return_value = {"id": 901}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 902}
+
+        self.cfg_mgr.set_strict_approval(True)
+        self.cfg_mgr.set_nitpick_mode(False)
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 16,
+            "title": "Strict approval with chill review",
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat", "sha": "abcdef12"},
+            "html_url": "https://github.com/owner/my-repo/pull/16"
+        }
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, '{"findings": [], "summary": "Clean"}', "")) as mock_cli:
+
+            res = self.engine.review_single_pr(repo_info, pr)
+
+        self.assertEqual(res["status"], "COMPLETED")
+        self.assertFalse(mock_cli.call_args.kwargs["nitpick_mode"])
 
     def test_review_records_account_in_log_and_comment(self):
         self.gh_client.get_username.return_value = "coderabbit-bot"

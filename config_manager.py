@@ -122,6 +122,8 @@ class ConfigManager:
         auto_approve_env = str(auto_approve_val).lower() in ("true", "1", "yes") if auto_approve_val else True
         strict_approval_val = os.getenv("STRICT_APPROVAL", "true")
         strict_approval_env = str(strict_approval_val).lower() in ("true", "1", "yes") if strict_approval_val else True
+        nitpick_mode_val = os.getenv("NITPICK_MODE", "true")
+        nitpick_mode_env = str(nitpick_mode_val).lower() in ("true", "1", "yes") if nitpick_mode_val else True
         daily_summary_time_env = os.getenv("DAILY_SUMMARY_TIME", "00:00").strip()
         daily_summary_enabled_val = os.getenv("DAILY_SUMMARY_ENABLED", "true")
         daily_summary_enabled_env = str(daily_summary_enabled_val).lower() in ("true", "1", "yes") if daily_summary_enabled_val else True
@@ -134,6 +136,7 @@ class ConfigManager:
             "max_files_limit": max_files,
             "auto_approve": auto_approve_env,
             "strict_approval": strict_approval_env,
+            "nitpick_mode": nitpick_mode_env,
             "daily_summary_time": daily_summary_time_env or "00:00",
             "daily_summary_enabled": daily_summary_enabled_env,
             "service_enabled": True
@@ -299,6 +302,19 @@ class ConfigManager:
             self.save_config(cfg)
             return cfg["strict_approval"]
 
+    def is_nitpick_mode(self) -> bool:
+        """Checks if CodeRabbit nitpick mode (assertive profile) is enabled."""
+        cfg = self.load_config()
+        return bool(cfg.get("nitpick_mode", True))
+
+    def set_nitpick_mode(self, enabled: bool) -> bool:
+        """Sets CodeRabbit nitpick mode (assertive vs chill profile)."""
+        with self._lock:
+            cfg = self.load_config()
+            cfg["nitpick_mode"] = bool(enabled)
+            self.save_config(cfg)
+            return cfg["nitpick_mode"]
+
     def get_repo_poll_interval(self) -> int:
         """Returns the interval in seconds between repository discovery scans."""
         cfg = self.load_config()
@@ -321,6 +337,7 @@ class ConfigManager:
             "max_files_limit": int(config.get("max_files_limit", 100)),
             "auto_approve": bool(config.get("auto_approve", True)),
             "strict_approval": bool(config.get("strict_approval", True)),
+            "nitpick_mode": bool(config.get("nitpick_mode", True)),
             "daily_summary_time": str(config.get("daily_summary_time", "00:00")),
             "daily_summary_enabled": bool(config.get("daily_summary_enabled", True)),
             "service_enabled": bool(config.get("service_enabled", True)),
@@ -376,6 +393,9 @@ class ConfigManager:
 
             if "strict_approval" in updates:
                 cfg["strict_approval"] = bool(updates["strict_approval"])
+
+            if "nitpick_mode" in updates:
+                cfg["nitpick_mode"] = bool(updates["nitpick_mode"])
 
             if "service_enabled" in updates:
                 cfg["service_enabled"] = bool(updates["service_enabled"])
