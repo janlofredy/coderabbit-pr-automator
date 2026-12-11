@@ -250,24 +250,41 @@ class AutoReviewEngine:
             logger.debug("Could not diff files since %s on PR #%s: %s", prev_sha[:8], pr_number, e)
             return None
 
-    def execute_coderabbit_cli(self, repo_path: str, base_ref: str, account: Optional[Dict[str, Any]] = None) -> Tuple[int, str, str]:
+    def execute_coderabbit_cli(
+        self,
+        repo_path: str,
+        base_ref: str,
+        account: Optional[Dict[str, Any]] = None,
+        strict_approval: bool = True,
+    ) -> Tuple[int, str, str]:
         """
         Executes CodeRabbit CLI in agent mode.
         If account is provided, configures credentials/profile for that account.
+        Uses assertive (nitpick) config when strict_approval is True, and chill config when False.
         Returns: (returncode, stdout, stderr)
         """
         cmd = ["coderabbit", "review", "--agent", "--base", base_ref]
 
-        # Look for .coderabbit.yaml config in the app directory or repo
-        config_paths = [
-            "/app/.coderabbit.yaml",
-            os.path.join(repo_path, ".coderabbit.yaml"),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), ".coderabbit.yaml"),
-        ]
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        profile_mode = "assertive/nitpick" if strict_approval else "chill"
+        if strict_approval:
+            config_paths = [
+                "/app/.coderabbit.yaml",
+                os.path.join(repo_path, ".coderabbit.yaml"),
+                os.path.join(app_dir, ".coderabbit.yaml"),
+            ]
+        else:
+            config_paths = [
+                "/app/.coderabbit.chill.yaml",
+                os.path.join(app_dir, ".coderabbit.chill.yaml"),
+                "/app/.coderabbit.yaml",
+                os.path.join(repo_path, ".coderabbit.yaml"),
+                os.path.join(app_dir, ".coderabbit.yaml"),
+            ]
         for cfg_path in config_paths:
             if os.path.isfile(cfg_path):
                 cmd.extend(["--config", cfg_path])
-                logger.info("Using CodeRabbit config: %s", cfg_path)
+                logger.info("Using CodeRabbit config (%s): %s", profile_mode, cfg_path)
                 break
 
         env = os.environ.copy()
@@ -1053,7 +1070,9 @@ class AutoReviewEngine:
             pr_key, True, attempt, "RUNNING_CODERABBIT", f"CodeRabbit ({account_name}) is analyzing the pull request"
         )
         start_time = time.time()
-        retcode, stdout, stderr = self.execute_coderabbit_cli(workdir, base_ref, account=account)
+        retcode, stdout, stderr = self.execute_coderabbit_cli(
+            workdir, base_ref, account=account, strict_approval=strict_approval
+        )
         elapsed = time.time() - start_time
         combined_output = f"{stdout}\n{stderr}"
 

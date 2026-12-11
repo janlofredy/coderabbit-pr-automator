@@ -1,0 +1,27 @@
+# CodeRabbit Review Configuration
+# Profile: "chill" for standard reviews (nitpick mode disabled)
+# Docs: https://docs.coderabbit.ai/configuration/
+
+language: "en-US"
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: true
+  high_level_summary: true
+  auto_review:
+    enabled: true
+  path_filters:
+    - "!**/dist/**"
+    - "!**/node_modules/**"
+    - "!**/vendor/**"
+    - "!**/*.min.js"
+    - "!**/*.min.css"
+    - "!**/package-lock.json"
+    - "!**/yarn.lock"
+    - "!**/composer.lock"
+  tone_instructions: >
+    Focus on verified bugs, security concerns, performance issues, and missing
+    error handling on critical paths. Skip stylistic nitpicks, naming
+    preferences, and minor cleanup suggestions. Only report issues you can
+    verify from the diff and repository context—avoid speculative
+    Question/Check prompts when behavior may already be enforced elsewhere.

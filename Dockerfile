@@ -34,7 +34,7 @@ RUN curl -fsSL https://cli.coderabbit.ai/install.sh -o /tmp/install.sh \
 WORKDIR /app
 
 # Copy application files
-COPY *.py dashboard.html pr_details.html entrypoint.sh .coderabbit.yaml /app/
+COPY *.py dashboard.html pr_details.html entrypoint.sh .coderabbit.yaml .coderabbit.chill.yaml /app/
 COPY assets /app/assets/
 
 
