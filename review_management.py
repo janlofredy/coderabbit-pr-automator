@@ -207,6 +207,10 @@ class ReviewManagementService:
                         item["error"] = "Pull request is closed or not available."
                         continue
 
+                    if (full_pr.get("draft") or full_pr.get("is_draft")) and not item.get("force"):
+                        self.review_engine.review_single_pr(repo_info, full_pr, force=False)
+                        continue
+
                     # Try available accounts with automatic failover and multi-account parallelism
                     accounts = self.config_manager.get_coderabbit_accounts()
                     enabled_accounts = [a for a in accounts if isinstance(a, dict) and a.get("enabled", True)] if accounts else []

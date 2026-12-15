@@ -569,6 +569,11 @@ class RepositoryManagementService:
             status_name = status_entry.get("status")
 
             # Check eligibility:
+            # 0. Skip draft pull requests
+            if pr.get("is_draft") or pr.get("draft"):
+                logger.debug("Skipping draft PR %s during discovery.", pr_key)
+                continue
+
             # 1. Skip if already reviewed on current commit SHA unless force
             head_sha = pr.get("head_sha", "")
             if status_name == "ALREADY_REVIEWED" and status_entry.get("head_sha") == head_sha and not force:

@@ -391,6 +391,9 @@ class DashboardBackend:
             )
             is_manual_approved = item.get("has_user_manually_approved", False)
 
+            is_draft = bool(item.get("is_draft", False) or item.get("draft", False))
+            item["is_draft"] = is_draft
+
             # Determine dynamic status badge
             if key in active_reviews:
                 active = active_reviews[key]
@@ -462,6 +465,10 @@ class DashboardBackend:
                 item["status_badge"] = "QUEUED"
                 item["status_label"] = "Queued for Review"
                 item["status_description"] = "In the review queue. The review worker will process this pull request shortly."
+            elif is_draft:
+                item["status_badge"] = "SKIPPED_DRAFT"
+                item["status_label"] = "Skipped: draft PR"
+                item["status_description"] = "Draft pull requests are skipped for automated review until marked ready for review."
             else:
                 item["status_badge"] = "PENDING_REVIEW"
                 item["status_label"] = "Pending Review"
@@ -506,8 +513,6 @@ class DashboardBackend:
             has_conflict = bool(item.get("has_conflict", False) or mergeable_state in ("dirty", "conflicting"))
             item["has_conflict"] = has_conflict
             item["mergeable_state"] = mergeable_state
-            is_draft = bool(item.get("is_draft", False) or item.get("draft", False))
-            item["is_draft"] = is_draft
 
             is_ready_to_merge = bool(
                 not is_draft

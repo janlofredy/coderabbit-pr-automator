@@ -1062,6 +1062,110 @@ Review complete. Detailed findings submitted directly to this pull request."""
         mutations = [c["variables"]["threadId"] for c in graphql_calls if "resolveReviewThread" in c["query"]]
         self.assertEqual(mutations, ["THREAD_RESOLVE"])
 
+    def test_review_single_pr_skips_draft_pr(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 30,
+            "title": "WIP: draft feature",
+            "draft": True,
+            "changed_files": 2,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-wip", "sha": "draftsha123"},
+            "html_url": "https://github.com/owner/my-repo/pull/30",
+        }
+
+        with patch.object(self.engine, "prepare_repo") as mock_prep, \
+             patch.object(self.engine, "checkout_pr") as mock_checkout, \
+             patch.object(self.engine, "execute_coderabbit_cli") as mock_cli:
+            res = self.engine.review_single_pr(repo_info, pr, force=False)
+
+        self.assertEqual(res["status"], "SKIPPED_DRAFT")
+        self.assertTrue(res["is_draft"])
+        self.assertEqual(res["head_sha"], "draftsha123")
+        mock_prep.assert_not_called()
+        mock_checkout.assert_not_called()
+        mock_cli.assert_not_called()
+        self.gh_client.submit_pull_request_review.assert_not_called()
+        self.gh_client.create_or_update_comment.assert_not_called()
+        saved_status = self.state_mgr.get_pr_status("owner/my-repo#30")
+        self.assertIsNotNone(saved_status)
+        self.assertEqual(saved_status["status"], "SKIPPED_DRAFT")
+        self.assertTrue(saved_status["is_draft"])
+
+    def test_review_single_pr_force_allows_draft_pr(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.get_review_comments_for_pr.return_value = []
+        self.gh_client.create_or_update_comment.return_value = {"id": 991}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 2001}
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 31,
+            "title": "WIP: forced draft review",
+            "draft": True,
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-wip-force", "sha": "draftforce123"},
+            "html_url": "https://github.com/owner/my-repo/pull/31",
+        }
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, '{"findings": [], "summary": "Looks good."}', "")) as mock_cli:
+            res = self.engine.review_single_pr(repo_info, pr, force=True)
+
+        self.assertEqual(res["status"], "COMPLETED")
+        mock_cli.assert_called_once()
+
+    def test_scan_and_review_all_skips_draft_prs(self):
+        self.cfg_mgr.add_repo("owner/my-repo", enabled=True)
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.get_review_comments_for_pr.return_value = []
+        self.gh_client.create_or_update_comment.return_value = {"id": 992}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 2002}
+
+        draft_pr = {
+            "number": 32,
+            "title": "Draft PR",
+            "draft": True,
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-draft", "sha": "sha_draft"},
+            "html_url": "https://github.com/owner/my-repo/pull/32",
+        }
+        ready_pr = {
+            "number": 33,
+            "title": "Ready PR",
+            "draft": False,
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-ready", "sha": "sha_ready"},
+            "html_url": "https://github.com/owner/my-repo/pull/33",
+        }
+        self.gh_client.list_open_prs.return_value = [draft_pr, ready_pr]
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, '{"findings": [], "summary": "Clean."}', "")) as mock_cli:
+            results = self.engine.scan_and_review_all(force=True)
+
+        self.assertEqual(len(results), 2)
+        statuses_by_key = {r["pr_key"]: r["status"] for r in results}
+        self.assertEqual(statuses_by_key["owner/my-repo#32"], "SKIPPED_DRAFT")
+        self.assertEqual(statuses_by_key["owner/my-repo#33"], "COMPLETED")
+        mock_cli.assert_called_once()
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -856,6 +856,9 @@
             if (pr.status_badge === 'SKIPPED_MAX_FILES') {
                 return { class: 'badge-red', text: `🛑 ${pr.status_label || 'Skipped (>100 Files)'}` };
             }
+            if (pr.status_badge === 'SKIPPED_DRAFT') {
+                return { class: 'badge-gray', text: '📝 Skipped (Draft)' };
+            }
             if (latestOutcome === 'COMMENTED' || latestOutcome.includes('NEEDS_WORK') || pr.status_badge === 'COMMENTS_POSTED') {
                 return { class: 'badge-blue', text: '💬 Comments Posted' };
             }

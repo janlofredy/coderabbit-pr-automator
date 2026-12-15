@@ -1934,6 +1934,101 @@ class TestDashboardBackend(unittest.TestCase):
             code, _ = _invoke_post("/api/pr/refresh", {"pr_key": "bad-key"})
             self.assertEqual(code, 400)
 
+    def test_discover_and_enqueue_pending_skips_draft_prs(self):
+        """Verify discover_and_enqueue_pending skips draft PRs and enqueues once marked ready."""
+        repo_service = self.backend.repository_service
+        draft_pr = {
+            "pr_key": "owner/repo#10",
+            "repo": "owner/repo",
+            "number": 10,
+            "head_sha": "sha10",
+            "base_ref": "main",
+            "is_draft": True,
+        }
+        ready_pr = {
+            "pr_key": "owner/repo#11",
+            "repo": "owner/repo",
+            "number": 11,
+            "head_sha": "sha11",
+            "base_ref": "main",
+            "is_draft": False,
+        }
+
+        with unittest.mock.patch.object(repo_service, "refresh_pr_cache", return_value=[draft_pr, ready_pr]):
+            enqueued = repo_service.discover_and_enqueue_pending(self.state_mgr, force=False)
+            self.assertEqual(enqueued, 1)
+            queue_keys = [j["pr_key"] for j in self.state_mgr.get_review_queue()]
+            self.assertEqual(queue_keys, ["owner/repo#11"])
+
+            # Even with force=True, bulk discovery skips drafts
+            repo_service.discover_and_enqueue_pending(self.state_mgr, force=True)
+            queue_keys = [j["pr_key"] for j in self.state_mgr.get_review_queue()]
+            self.assertEqual(queue_keys, ["owner/repo#11"])
+
+        # Simulate PR #10 having been recorded as SKIPPED_DRAFT, then marked ready for review
+        self.state_mgr.record_pr_status("owner/repo#10", {"pr_key": "owner/repo#10", "status": "SKIPPED_DRAFT", "head_sha": "sha10"})
+        draft_pr["is_draft"] = False
+        with unittest.mock.patch.object(repo_service, "refresh_pr_cache", return_value=[draft_pr]):
+            enqueued_after_ready = repo_service.discover_and_enqueue_pending(self.state_mgr, force=False)
+            self.assertEqual(enqueued_after_ready, 1)
+            queue_keys = [j["pr_key"] for j in self.state_mgr.get_review_queue()]
+            self.assertIn("owner/repo#10", queue_keys)
+
+    def test_draft_pr_unreviewed_shows_skipped_draft_badge(self):
+        """Verify unreviewed draft PRs show SKIPPED_DRAFT and switch to PENDING_REVIEW when marked ready."""
+        self.backend.repository_service._cached_prs = [
+            {
+                "pr_key": "owner/repo#201",
+                "repo": "owner/repo",
+                "number": 201,
+                "title": "WIP draft PR",
+                "author": "alice",
+                "is_draft": True,
+                "has_conflict": False,
+                "mergeable_state": "clean",
+                "checks_status": "PASSED",
+                "has_check_error": False,
+                "has_other_changes_requested": False,
+                "other_approved_by": [],
+                "has_user_auto_approved": False,
+            }
+        ]
+        status = self.backend.get_annotated_status()
+        pr = status["pull_requests"][0]
+        self.assertEqual(pr["status_badge"], "SKIPPED_DRAFT")
+
+        # When marked ready for review, it should become PENDING_REVIEW even if status_entry was SKIPPED_DRAFT
+        self.state_mgr.record_pr_status("owner/repo#201", {"pr_key": "owner/repo#201", "status": "SKIPPED_DRAFT"})
+        self.backend.repository_service._cached_prs[0]["is_draft"] = False
+        status_ready = self.backend.get_annotated_status()
+        self.assertEqual(status_ready["pull_requests"][0]["status_badge"], "PENDING_REVIEW")
+
+    def test_review_queue_worker_skips_draft_pr(self):
+        """Verify queued PRs that are drafts (force=False) are skipped without running CodeRabbit."""
+        self.cfg_mgr.add_repo("owner/repo", enabled=True)
+        review_service = self.backend.review_service
+        review_service.enqueue_pr("owner/repo#301", force=False, repo="owner/repo", number=301, head_sha="sha301")
+
+        full_draft_pr = {
+            "number": 301,
+            "state": "open",
+            "draft": True,
+            "title": "Queued PR turned draft",
+            "user": {"login": "alice"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-draft", "sha": "sha301"},
+            "html_url": "https://github.com/owner/repo/pull/301",
+        }
+        self.gh_client.get_pr.return_value = full_draft_pr
+
+        with unittest.mock.patch.object(self.backend.review_engine, "execute_coderabbit_cli") as mock_cli:
+            review_service._drain_review_queue(_spawned=False)
+
+        mock_cli.assert_not_called()
+        saved_status = self.state_mgr.get_pr_status("owner/repo#301")
+        self.assertIsNotNone(saved_status)
+        self.assertEqual(saved_status["status"], "SKIPPED_DRAFT")
+
 if __name__ == "__main__":
     unittest.main()
 

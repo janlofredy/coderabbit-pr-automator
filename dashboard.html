@@ -2133,6 +2133,9 @@
             if (pr.status_badge === 'SKIPPED_MAX_FILES') {
                 return { class: 'badge-red', text: `🛑 ${pr.status_label || 'Skipped (>100 Files)'}` };
             }
+            if (pr.status_badge === 'SKIPPED_DRAFT') {
+                return { class: 'badge-gray', text: '📝 Skipped (Draft)' };
+            }
             // Priority 7: Default Pending Review
             return { class: 'badge-gray', text: '⏳ Bot Pending Review' };
         }

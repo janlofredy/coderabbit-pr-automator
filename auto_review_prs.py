@@ -853,6 +853,22 @@ class AutoReviewEngine:
         pr_author = (pr.get("user") or {}).get("login", "")
         auth_user = self.github_client.get_username()
         is_own_pr = bool(auth_user and pr_author.lower() == auth_user.lower())
+        is_draft = bool(pr.get("draft", False) or pr.get("is_draft", False))
+
+        if is_draft and not force:
+            logger.info("Skipping review of draft PR %s", pr_key)
+            status_data = {
+                "pr_key": pr_key,
+                "status": "SKIPPED_DRAFT",
+                "head_sha": head_sha,
+                "title": pr.get("title", ""),
+                "html_url": pr.get("html_url", ""),
+                "author": pr_author,
+                "is_own_pr": is_own_pr,
+                "is_draft": True,
+            }
+            self.state_manager.record_pr_status(pr_key, status_data)
+            return status_data
 
         config = self.config_manager.load_config()
         max_files_limit = config.get("max_files_limit", 100)
@@ -1707,7 +1723,8 @@ Review complete. Detailed findings submitted directly to this pull request.
                 prs = self.github_client.list_open_prs(owner, repo_name)
                 logger.info("Found %d open PR(s) for %s", len(prs), full_name)
                 for pr in prs:
-                    res = self.review_single_pr(repo_info, pr, force=force)
+                    is_draft = bool(pr.get("draft", False) or pr.get("is_draft", False))
+                    res = self.review_single_pr(repo_info, pr, force=(False if is_draft else force))
                     results.append(res)
             except Exception as e:
                 logger.error("Error processing repository %s: %s", full_name, e)
