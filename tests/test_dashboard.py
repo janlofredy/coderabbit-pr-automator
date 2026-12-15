@@ -2029,6 +2029,34 @@ class TestDashboardBackend(unittest.TestCase):
         self.assertIsNotNone(saved_status)
         self.assertEqual(saved_status["status"], "SKIPPED_DRAFT")
 
+    def test_annotated_status_sorts_drafts_to_end(self):
+        """Verify get_annotated_status places draft PRs after non-draft PRs regardless of base branch or age."""
+        self.backend.repository_service._cached_prs = [
+            {
+                "pr_key": "owner/repo#401",
+                "repo": "owner/repo",
+                "number": 401,
+                "title": "Newer draft targeting main",
+                "author": "alice",
+                "base_ref": "main",
+                "created_at": "2026-12-15T12:00:00Z",
+                "is_draft": True,
+            },
+            {
+                "pr_key": "owner/repo#402",
+                "repo": "owner/repo",
+                "number": 402,
+                "title": "Older ready PR targeting develop",
+                "author": "bob",
+                "base_ref": "develop",
+                "created_at": "2026-12-10T12:00:00Z",
+                "is_draft": False,
+            },
+        ]
+        status = self.backend.get_annotated_status()
+        numbers = [p["number"] for p in status["pull_requests"]]
+        self.assertEqual(numbers, [402, 401])
+
 if __name__ == "__main__":
     unittest.main()
 

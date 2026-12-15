@@ -1118,6 +1118,10 @@
 
         <div class="section-header">
             <h2 class="section-title">Open Pull Requests</h2>
+            <label for="toggle-show-drafts" style="display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.85rem; color: var(--text-muted); user-select: none;">
+                <input type="checkbox" id="toggle-show-drafts" onchange="toggleShowDrafts(this.checked)" style="width: 15px; height: 15px; accent-color: var(--primary); cursor: pointer;">
+                <span>Show drafts <span id="draft-count-badge" class="badge badge-gray" style="font-size: 0.72rem; margin-left: 0.2rem; display: none;">0</span></span>
+            </label>
         </div>
 
         <div id="pr-container" class="pr-grid">
@@ -2145,6 +2149,27 @@
         }
 
         const collapsedRepos = new Set(JSON.parse(localStorage.getItem('coderabbit_collapsed_repos') || '[]'));
+        let showDrafts = localStorage.getItem('coderabbit_show_drafts') === 'true';
+
+        function initShowDraftsCheckbox() {
+            const cb = document.getElementById('toggle-show-drafts');
+            if (cb) cb.checked = showDrafts;
+        }
+        initShowDraftsCheckbox();
+
+        function toggleShowDrafts(checked) {
+            showDrafts = !!checked;
+            try {
+                localStorage.setItem('coderabbit_show_drafts', showDrafts ? 'true' : 'false');
+            } catch (e) {}
+            if (currentStatus) {
+                renderPRs(
+                    currentStatus.pull_requests || [],
+                    currentStatus.review_queue || { active: null, pending: [] },
+                    currentStatus.repositories || []
+                );
+            }
+        }
 
         function toggleRepoCollapse(repoName, event) {
             if (event) {
@@ -2174,6 +2199,14 @@
         function renderPRs(prs, queue = { active: null, pending: [] }, repositories = []) {
             const container = document.getElementById('pr-container');
             const enabledRepos = (repositories || []).filter(r => r.enabled);
+            initShowDraftsCheckbox();
+
+            const totalDrafts = (prs || []).filter(pr => !!pr.is_draft).length;
+            const draftBadge = document.getElementById('draft-count-badge');
+            if (draftBadge) {
+                draftBadge.textContent = totalDrafts;
+                draftBadge.style.display = totalDrafts > 0 ? 'inline-flex' : 'none';
+            }
 
             if ((!prs || prs.length === 0) && enabledRepos.length === 0) {
                 container.innerHTML = `
@@ -2192,6 +2225,7 @@
             const queuedPrKeys = new Set((queue.pending || []).map(item => item.pr_key));
 
             const groupedPRs = new Map();
+            const hiddenDraftsByRepo = new Map();
             // Pre-seed enabled repositories in configured order so they always appear
             enabledRepos.forEach(r => {
                 if (r.full_name) groupedPRs.set(r.full_name, []);
@@ -2200,6 +2234,10 @@
             (prs || []).forEach(pr => {
                 const repo = pr.repo || 'Other repositories';
                 if (!groupedPRs.has(repo)) groupedPRs.set(repo, []);
+                if (!showDrafts && pr.is_draft) {
+                    hiddenDraftsByRepo.set(repo, (hiddenDraftsByRepo.get(repo) || 0) + 1);
+                    return;
+                }
                 groupedPRs.get(repo).push(pr);
             });
 
@@ -2216,6 +2254,7 @@
             container.innerHTML = Array.from(groupedPRs.entries()).map(([repo, repoPRs]) => {
                 const isCollapsed = collapsedRepos.has(repo);
                 const repoSafeId = repo.replace(/[^a-zA-Z0-9_-]/g, '_');
+                const hiddenCount = hiddenDraftsByRepo.get(repo) || 0;
                 return `
                 <section class="repo-pr-group" data-repo="${escapeHtml(repo)}">
                     <h3 class="repo-pr-group-header">
@@ -2232,7 +2271,7 @@
                                 </svg>
                             </span>
                             <span>📁 ${escapeHtml(repo)}</span>
-                            <span class="repo-pr-group-count">${repoPRs.length} ${repoPRs.length === 1 ? 'pull request' : 'pull requests'}</span>
+                            <span class="repo-pr-group-count">${repoPRs.length} ${repoPRs.length === 1 ? 'pull request' : 'pull requests'}${hiddenCount > 0 ? ` (${hiddenCount} draft${hiddenCount === 1 ? '' : 's'} hidden)` : ''}</span>
                         </button>
                         <button type="button"
                                 class="btn btn-sm btn-secondary"
@@ -2245,7 +2284,7 @@
                     <div id="repo-content-${escapeHtml(repoSafeId)}" class="repo-pr-content" ${isCollapsed ? 'hidden' : ''}>
                         ${repoPRs.length === 0 ? `
                             <div class="empty-state" style="padding: 1.5rem; margin-top: 0.5rem; grid-column: 1 / -1;">
-                                <p style="margin: 0; color: var(--text-muted); font-size: 0.85rem;">✨ No open pull requests in this repository.</p>
+                                <p style="margin: 0; color: var(--text-muted); font-size: 0.85rem;">${hiddenCount > 0 ? `✨ No ready pull requests (${hiddenCount} draft${hiddenCount === 1 ? '' : 's'} hidden).` : '✨ No open pull requests in this repository.'}</p>
                             </div>
                         ` : `
                         <div class="repo-pr-grid">
@@ -4067,8 +4106,8 @@
                 });
                 return Object.keys(grouped).map(author => {
                     const prs = grouped[author].sort((a, b) => {
-                        if (a.needs_action !== b.needs_action) return a.needs_action ? -1 : 1;
                         if (a.is_draft !== b.is_draft) return a.is_draft ? 1 : -1;
+                        if (a.needs_action !== b.needs_action) return a.needs_action ? -1 : 1;
                         if (a.ready_to_merge !== b.ready_to_merge) return a.ready_to_merge ? 1 : -1;
                         if (b.action_items.length !== a.action_items.length) return b.action_items.length - a.action_items.length;
                         return String(a.repo).localeCompare(String(b.repo)) || (Number(a.number) - Number(b.number));

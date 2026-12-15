@@ -204,8 +204,8 @@ def build_open_prs_by_author(open_prs: List[Dict[str, Any]]) -> List[Dict[str, A
     for author, prs in grouped.items():
         prs.sort(
             key=lambda p: (
-                not p["needs_action"],
                 p["is_draft"],
+                not p["needs_action"],
                 p["ready_to_merge"],
                 -len(p["action_items"]),
                 str(p.get("repo") or "").lower(),
@@ -380,8 +380,9 @@ def generate_daily_summary(
         elif len(repo_targets) == 1:
             merged_prs.extend(_fetch_repo_merged(repo_targets[0]))
 
-    # Sort open PRs and merged PRs
+    # Sort open PRs and merged PRs (drafts always at the end)
     open_prs.sort(key=lambda p: p.get("updated_at", ""), reverse=True)
+    open_prs.sort(key=lambda p: bool(p.get("is_draft", False)))
     merged_prs.sort(key=lambda p: p.get("merged_at", ""), reverse=True)
     open_prs_by_author = build_open_prs_by_author(open_prs)
 

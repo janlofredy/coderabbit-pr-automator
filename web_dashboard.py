@@ -549,6 +549,7 @@ class DashboardBackend:
                 return 0.0
 
         annotated_prs.sort(key=lambda p: (
+            bool(p.get("is_draft", False)),
             get_bucket(p),
             p.get("stack_position", 1),
             -get_created_timestamp(p)

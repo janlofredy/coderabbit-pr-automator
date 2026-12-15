@@ -909,6 +909,48 @@ class TestDailySummaryEngine(unittest.TestCase):
             self.assertIn("[repo#7](https://github.com/org/repo/pull/7) - Checks Failed", content)
             self.assertNotIn("@bob", content)
 
+    def test_daily_summary_sorts_drafts_to_end(self):
+        """Verify open_prs and open_prs_by_author place draft PRs at the end."""
+        annotated_status = {
+            "repositories": [{"full_name": "owner/repo", "enabled": True}],
+            "pull_requests": [
+                {
+                    "pr_key": "owner/repo#60",
+                    "repo": "owner/repo",
+                    "number": 60,
+                    "title": "Newer draft with conflict",
+                    "author": "alice",
+                    "html_url": "https://github.com/owner/repo/pull/60",
+                    "created_at": "2026-12-15T10:00:00Z",
+                    "updated_at": "2026-12-15T12:00:00Z",
+                    "is_draft": True,
+                    "has_conflict": True,
+                    "ready_to_merge": False,
+                },
+                {
+                    "pr_key": "owner/repo#61",
+                    "repo": "owner/repo",
+                    "number": 61,
+                    "title": "Older ready PR",
+                    "author": "alice",
+                    "html_url": "https://github.com/owner/repo/pull/61",
+                    "created_at": "2026-12-10T10:00:00Z",
+                    "updated_at": "2026-12-10T12:00:00Z",
+                    "is_draft": False,
+                    "ready_to_merge": True,
+                },
+            ],
+        }
+        self.gh_client.list_recently_merged_prs.return_value = []
+        summary = generate_daily_summary(
+            annotated_status=annotated_status,
+            github_client=self.gh_client,
+            state_manager=self.state_mgr,
+            hours=24,
+        )
+        self.assertEqual([p["number"] for p in summary["open_prs"]], [61, 60])
+        self.assertEqual([p["number"] for p in summary["open_prs_by_author"][0]["prs"]], [61, 60])
+
 
 if __name__ == "__main__":
     unittest.main()
