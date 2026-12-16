@@ -333,7 +333,16 @@ class TestReviewEngine(unittest.TestCase):
         self.assertEqual(res["review_outcome"], "APPROVED")
         # Old inline threads must be resolved even when this review has no findings.
         self.gh_client.resolve_previous_review_threads.assert_called_once_with(
-            "owner", "my-repo", 13, "coderabbit-bot", keep_review_id=802
+            "owner",
+            "my-repo",
+            13,
+            "coderabbit-bot",
+            keep_review_id=802,
+            keep_comment_ids=None,
+            only_resolve_when_changed=True,
+            files_changed_since_last_review=None,
+            current_pr_files=set(),
+            return_details=True,
         )
         self.gh_client.minimize_previous_reviews.assert_called_once_with(
             "owner", "my-repo", 13, "coderabbit-bot", keep_review_id=802
@@ -647,10 +656,11 @@ Review complete. Detailed findings submitted directly to this pull request."""
 
         review_kwargs = self.gh_client.submit_pull_request_review.call_args[1]
         self.assertEqual(review_kwargs["event"], "APPROVE")
-        self.assertIn("Questions (Non-blocking)**: 1", review_kwargs["body"])
-        comments = review_kwargs["comments"]
-        self.assertEqual(len(comments), 1)
-        self.assertTrue(comments[0]["body"].startswith("❓ **CodeRabbit [QUESTION]**: Question:"))
+        self.assertNotIn("Questions (Non-blocking)", review_kwargs["body"])
+        self.assertIn("Total Findings**: 0", review_kwargs["body"])
+        self.assertIsNone(review_kwargs["comments"])
+        completed_body = self.gh_client.create_or_update_comment.call_args[0][3]
+        self.assertNotIn("question(s)", completed_body)
 
         report_path = os.path.join(self.reviews_dir, res["report_file"])
         with open(report_path, "r", encoding="utf-8") as rf:
@@ -753,13 +763,10 @@ Review complete. Detailed findings submitted directly to this pull request."""
 
         self.assertEqual(res["event"], "APPROVE")
         self.assertEqual(res["question_count"], 3)
-        self.assertEqual(res["duplicate_questions_skipped"], 2)
+        self.assertEqual(res["duplicate_questions_skipped"], 0)
         review_kwargs = self.gh_client.submit_pull_request_review.call_args[1]
-        self.assertIn("2 duplicate skipped", review_kwargs["body"])
-        comments = review_kwargs["comments"]
-        self.assertEqual(len(comments), 1)
-        self.assertEqual(comments[0]["line"], 55)
-        self.assertIn("Is this new branch reachable", comments[0]["body"])
+        self.assertNotIn("Questions (Non-blocking)", review_kwargs["body"])
+        self.assertIsNone(review_kwargs["comments"])
         self.gh_client.resolve_previous_review_threads.assert_called_once()
 
     def test_question_in_codegen_instructions_with_preamble_detected(self):
@@ -821,9 +828,10 @@ Review complete. Detailed findings submitted directly to this pull request."""
 
         self.assertEqual(res["event"], "APPROVE")
         self.assertEqual(res["question_count"], 1)
-        self.assertEqual(res["duplicate_questions_skipped"], 1)
+        self.assertEqual(res["duplicate_questions_skipped"], 0)
         review_kwargs = self.gh_client.submit_pull_request_review.call_args[1]
         self.assertIsNone(review_kwargs["comments"])
+        self.assertNotIn("Questions (Non-blocking)", review_kwargs["body"])
 
     def test_question_on_unchanged_file_since_last_reviewed_sha_suppressed(self):
         self.gh_client.get_username.return_value = "coderabbit-bot"
@@ -877,10 +885,12 @@ Review complete. Detailed findings submitted directly to this pull request."""
             res = self.engine.review_single_pr(repo_info, pr)
 
         self.assertEqual(res["question_count"], 2)
-        self.assertEqual(res["duplicate_questions_skipped"], 1)
-        comments = self.gh_client.submit_pull_request_review.call_args[1]["comments"]
-        self.assertEqual(len(comments), 1)
-        self.assertEqual(comments[0]["path"], "app/Modified.php")
+        self.assertEqual(res["duplicate_questions_skipped"], 0)
+        review_kwargs = self.gh_client.submit_pull_request_review.call_args[1]
+        self.assertIsNone(review_kwargs["comments"])
+        self.assertNotIn("Questions (Non-blocking)", review_kwargs["body"])
+        logs = self.state_mgr.get_pr_logs("owner/my-repo#25")
+        self.assertEqual(logs[0]["question_count"], 2)
 
     def test_reworded_major_issue_deduplicated_preserves_thread_and_blocks(self):
         self.gh_client.get_username.return_value = "coderabbit-bot"
@@ -931,7 +941,16 @@ Review complete. Detailed findings submitted directly to this pull request."""
         self.assertIn("Still Open From Previous Review", review_kwargs["body"])
         self.assertIn("https://github.com/owner/my-repo/pull/26#discussion_r7771", review_kwargs["body"])
         self.gh_client.resolve_previous_review_threads.assert_called_once_with(
-            "owner", "my-repo", 26, "coderabbit-bot", keep_review_id=962, keep_comment_ids={7771}
+            "owner",
+            "my-repo",
+            26,
+            "coderabbit-bot",
+            keep_review_id=962,
+            keep_comment_ids={7771},
+            only_resolve_when_changed=True,
+            files_changed_since_last_review=None,
+            current_pr_files={"app/services/attendance/absencesuppressionresolver.php"},
+            return_details=True,
         )
 
     def test_prior_question_does_not_suppress_major_issue_on_same_line(self):
@@ -1061,6 +1080,319 @@ Review complete. Detailed findings submitted directly to this pull request."""
         self.assertEqual(resolved, 1)
         mutations = [c["variables"]["threadId"] for c in graphql_calls if "resolveReviewThread" in c["query"]]
         self.assertEqual(mutations, ["THREAD_RESOLVE"])
+
+    def test_resolve_previous_review_threads_only_resolves_when_changed_and_leaves_questions(self):
+        real_gh_client = GitHubClient(token="fake-token")
+        real_gh_client.get_pr = MagicMock(return_value={"node_id": "PR_node_999"})
+        graphql_calls = []
+
+        def fake_request(method, url, payload=None):
+            graphql_calls.append(payload)
+            if "reviewThreads" in payload["query"]:
+                return {
+                    "data": {
+                        "node": {
+                            "reviewThreads": {
+                                "nodes": [
+                                    {
+                                        "id": "THREAD_UNCHANGED",
+                                        "isResolved": False,
+                                        "isOutdated": False,
+                                        "path": "src/unchanged.py",
+                                        "line": 10,
+                                        "comments": {
+                                            "nodes": [{
+                                                "databaseId": 101,
+                                                "body": "🐰 **CodeRabbit [MAJOR]**: Fix null check.",
+                                                "url": "https://github.com/o/r/pull/1#discussion_r101",
+                                                "author": {"login": "coderabbit-bot"},
+                                                "pullRequestReview": {"databaseId": 50},
+                                            }]
+                                        },
+                                    },
+                                    {
+                                        "id": "THREAD_MODIFIED_WITH_HUMAN_REPLY",
+                                        "isResolved": False,
+                                        "isOutdated": False,
+                                        "path": "src/modified.py",
+                                        "line": 20,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "databaseId": 102,
+                                                    "body": "🐰 **CodeRabbit [MAJOR]**: Handle empty list.",
+                                                    "url": "https://github.com/o/r/pull/1#discussion_r102",
+                                                    "author": {"login": "coderabbit-bot"},
+                                                    "pullRequestReview": {"databaseId": 50},
+                                                },
+                                                {
+                                                    "databaseId": 103,
+                                                    "body": "Fixed in next commit.",
+                                                    "url": "https://github.com/o/r/pull/1#discussion_r103",
+                                                    "author": {"login": "dev-user"},
+                                                    "pullRequestReview": {"databaseId": 51},
+                                                },
+                                            ]
+                                        },
+                                    },
+                                    {
+                                        "id": "THREAD_OUTDATED",
+                                        "isResolved": False,
+                                        "isOutdated": True,
+                                        "path": "src/unchanged.py",
+                                        "line": 30,
+                                        "comments": {
+                                            "nodes": [{
+                                                "databaseId": 104,
+                                                "body": "🐰 **CodeRabbit [MINOR]**: Rename variable.",
+                                                "url": "https://github.com/o/r/pull/1#discussion_r104",
+                                                "author": {"login": "coderabbit-bot"},
+                                                "pullRequestReview": {"databaseId": 50},
+                                            }]
+                                        },
+                                    },
+                                    {
+                                        "id": "THREAD_REMOVED_FILE",
+                                        "isResolved": False,
+                                        "isOutdated": False,
+                                        "path": "src/deleted.py",
+                                        "line": 5,
+                                        "comments": {
+                                            "nodes": [{
+                                                "databaseId": 105,
+                                                "body": "🐰 **CodeRabbit [MAJOR]**: Remove dead code.",
+                                                "url": "https://github.com/o/r/pull/1#discussion_r105",
+                                                "author": {"login": "coderabbit-bot"},
+                                                "pullRequestReview": {"databaseId": 50},
+                                            }]
+                                        },
+                                    },
+                                    {
+                                        "id": "THREAD_LEGACY_QUESTION",
+                                        "isResolved": False,
+                                        "isOutdated": True,
+                                        "path": "src/modified.py",
+                                        "line": 40,
+                                        "comments": {
+                                            "nodes": [{
+                                                "databaseId": 106,
+                                                "body": "❓ **CodeRabbit [QUESTION]**: Question: Is this intentional?",
+                                                "url": "https://github.com/o/r/pull/1#discussion_r106",
+                                                "author": {"login": "coderabbit-bot"},
+                                                "pullRequestReview": {"databaseId": 50},
+                                            }]
+                                        },
+                                    },
+                                ],
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            }
+                        }
+                    }
+                }
+            return {"data": {"resolveReviewThread": {"thread": {"id": payload["variables"]["threadId"], "isResolved": True}}}}
+
+        real_gh_client._request = MagicMock(side_effect=fake_request)
+        details = real_gh_client.resolve_previous_review_threads(
+            "owner",
+            "my-repo",
+            31,
+            "coderabbit-bot",
+            keep_review_id=200,
+            only_resolve_when_changed=True,
+            files_changed_since_last_review={"src/modified.py"},
+            current_pr_files={"src/unchanged.py", "src/modified.py"},
+            return_details=True,
+        )
+
+        self.assertEqual(details["resolved_count"], 3)
+        self.assertEqual(
+            set(details["resolved_thread_ids"]),
+            {"THREAD_MODIFIED_WITH_HUMAN_REPLY", "THREAD_OUTDATED", "THREAD_REMOVED_FILE"},
+        )
+        mutations = [c["variables"]["threadId"] for c in graphql_calls if "resolveReviewThread" in c["query"]]
+        self.assertNotIn("THREAD_UNCHANGED", mutations)
+        self.assertNotIn("THREAD_LEGACY_QUESTION", mutations)
+
+    def test_resolve_previous_review_threads_tags_no_change_human_reply_in_db(self):
+        real_gh_client = GitHubClient(token="fake-token")
+        real_gh_client.get_pr = MagicMock(return_value={"node_id": "PR_node_888"})
+        graphql_calls = []
+
+        def fake_request(method, url, payload=None):
+            graphql_calls.append(payload)
+            if "reviewThreads" in payload["query"]:
+                return {
+                    "data": {
+                        "node": {
+                            "reviewThreads": {
+                                "nodes": [
+                                    {
+                                        "id": "THREAD_NO_CHANGE",
+                                        "isResolved": False,
+                                        "isOutdated": False,
+                                        "path": "src/service.py",
+                                        "line": 42,
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "databaseId": 201,
+                                                    "body": "🐰 **CodeRabbit [MAJOR]**: Validate input before saving.",
+                                                    "url": "https://github.com/o/r/pull/2#discussion_r201",
+                                                    "author": {"login": "coderabbit-bot"},
+                                                    "pullRequestReview": {"databaseId": 60},
+                                                },
+                                                {
+                                                    "databaseId": 202,
+                                                    "body": "No changes made, this is already handled in the controller.",
+                                                    "url": "https://github.com/o/r/pull/2#discussion_r202",
+                                                    "author": {"login": "alice"},
+                                                    "pullRequestReview": {"databaseId": 61},
+                                                },
+                                            ]
+                                        },
+                                    },
+                                ],
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            }
+                        }
+                    }
+                }
+            return {"data": {"resolveReviewThread": {"thread": {"id": payload["variables"]["threadId"], "isResolved": True}}}}
+
+        real_gh_client._request = MagicMock(side_effect=fake_request)
+        details = real_gh_client.resolve_previous_review_threads(
+            "owner",
+            "my-repo",
+            32,
+            "coderabbit-bot",
+            keep_review_id=200,
+            only_resolve_when_changed=True,
+            files_changed_since_last_review=set(),
+            current_pr_files={"src/service.py"},
+            return_details=True,
+        )
+
+        self.assertEqual(details["resolved_count"], 0)
+        mutations = [c for c in graphql_calls if "resolveReviewThread" in c["query"]]
+        self.assertEqual(mutations, [])
+        self.assertEqual(len(details["db_resolved_threads"]), 1)
+        tagged = details["db_resolved_threads"][0]
+        self.assertEqual(tagged["thread_id"], "THREAD_NO_CHANGE")
+        self.assertEqual(tagged["file_path"], "src/service.py")
+        self.assertEqual(tagged["line"], 42)
+        self.assertEqual(tagged["human_reply_author"], "alice")
+        self.assertEqual(tagged["resolution_status"], "resolved_in_db")
+        self.assertFalse(tagged["github_resolved"])
+
+    def test_review_single_pr_tags_no_change_threads_and_updates_when_github_resolved(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.get_review_comments_for_pr.return_value = []
+        self.gh_client.create_or_update_comment.return_value = {"id": 981}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 982}
+        self.gh_client.resolve_previous_review_threads.return_value = {
+            "resolved_count": 0,
+            "resolved_thread_ids": [],
+            "already_resolved_thread_ids": [],
+            "preserved_thread_ids": [],
+            "db_resolved_threads": [{
+                "thread_id": "THREAD_DB_1",
+                "comment_id": 301,
+                "file_path": "app/main.py",
+                "line": 15,
+                "comment_url": "https://github.com/owner/my-repo/pull/33#discussion_r301",
+                "issue_summary": "Check edge case",
+                "resolution_status": "resolved_in_db",
+                "reason": "false positive",
+                "human_reply_author": "bob",
+                "human_reply_body": "False positive, intentional fallback.",
+                "github_resolved": False,
+            }],
+        }
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 33,
+            "title": "DB resolution lifecycle",
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-db", "sha": "sha111111"},
+            "html_url": "https://github.com/owner/my-repo/pull/33",
+        }
+        clean_output = '{"findings": [], "summary": "No issues found."}'
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={"app/main.py": {15}}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, clean_output, "")):
+            res1 = self.engine.review_single_pr(repo_info, pr)
+
+        self.assertEqual(res1["db_resolved_threads_count"], 1)
+        open_db = self.state_mgr.get_pr_thread_resolutions("owner/my-repo#33", include_github_resolved=False)
+        self.assertEqual(len(open_db), 1)
+        self.assertEqual(open_db[0]["thread_id"], "THREAD_DB_1")
+
+        # Next review: human manually resolved the thread on GitHub
+        self.gh_client.resolve_previous_review_threads.return_value = {
+            "resolved_count": 0,
+            "resolved_thread_ids": [],
+            "already_resolved_thread_ids": ["THREAD_DB_1"],
+            "preserved_thread_ids": [],
+            "db_resolved_threads": [],
+        }
+        pr["head"]["sha"] = "sha222222"
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={"app/main.py": {15}}), \
+             patch.object(self.engine, "get_files_changed_since_sha", return_value=set()), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, clean_output, "")):
+            self.engine.review_single_pr(repo_info, pr)
+
+        open_db_after = self.state_mgr.get_pr_thread_resolutions("owner/my-repo#33", include_github_resolved=False)
+        self.assertEqual(len(open_db_after), 0)
+        all_db_after = self.state_mgr.get_pr_thread_resolutions("owner/my-repo#33", include_github_resolved=True)
+        self.assertEqual(len(all_db_after), 1)
+        self.assertTrue(all_db_after[0]["github_resolved"])
+        self.assertEqual(all_db_after[0]["resolution_status"], "resolved_on_github")
+
+    def test_force_review_same_sha_passes_empty_changed_files(self):
+        self.gh_client.get_username.return_value = "coderabbit-bot"
+        self.gh_client.has_user_reviewed_sha.return_value = (False, None)
+        self.gh_client.get_review_comments_for_pr.return_value = []
+        self.gh_client.create_or_update_comment.return_value = {"id": 991}
+        self.gh_client.submit_pull_request_review.return_value = {"id": 992}
+        self.gh_client.resolve_previous_review_threads.return_value = 0
+        self.state_mgr.record_pr_log("owner/my-repo#34", {
+            "status": "COMPLETED",
+            "review_outcome": "APPROVED",
+            "head_sha": "samesha123",
+        })
+
+        repo_info = {"full_name": "owner/my-repo", "path": os.path.join(self.repos_dir, "owner/my-repo")}
+        pr = {
+            "number": 34,
+            "title": "Force same SHA",
+            "changed_files": 1,
+            "user": {"login": "contributor"},
+            "base": {"ref": "main"},
+            "head": {"ref": "feat-same", "sha": "samesha123"},
+            "html_url": "https://github.com/owner/my-repo/pull/34",
+        }
+        clean_output = '{"findings": [], "summary": "Clean."}'
+
+        with patch.object(self.engine, "prepare_repo", return_value=True), \
+             patch.object(self.engine, "checkout_pr", return_value=True), \
+             patch.object(self.engine, "count_changed_files", return_value=1), \
+             patch.object(self.engine, "get_valid_diff_lines", return_value={"app/main.py": {10}}), \
+             patch.object(self.engine, "execute_coderabbit_cli", return_value=(0, clean_output, "")):
+            self.engine.review_single_pr(repo_info, pr, force=True)
+
+        call_kwargs = self.gh_client.resolve_previous_review_threads.call_args[1]
+        self.assertEqual(call_kwargs["files_changed_since_last_review"], set())
+        self.assertTrue(call_kwargs["only_resolve_when_changed"])
 
     def test_review_single_pr_skips_draft_pr(self):
         self.gh_client.get_username.return_value = "coderabbit-bot"

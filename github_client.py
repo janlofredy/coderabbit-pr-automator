@@ -216,6 +216,29 @@ class GitHubClient:
                 logger.error("Network error accessing GitHub API on %s %s: %s", method, url, e)
                 raise GitHubAPIException(0, str(e.reason), {}) from e
 
+    _NO_CHANGE_ACK_RE = re.compile(
+        r"\b(?:no\s+(?:code\s+)?changes?(?:\s+made)?|false\s+positive|intentional(?:ly)?|by\s+design|won['’]?t\s*fix|wontfix|already\s+handled|not\s+needed)\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _is_question_comment_body(body: str) -> bool:
+        """Return True if a review comment body represents a CodeRabbit Question prompt."""
+        text = str(body or "")
+        return bool(
+            "[question]" in text.lower()
+            or re.search(r"(?:^|\n|\*\*:\s*)\s*(?:❓\s*)?question\s*:", text, re.IGNORECASE)
+        )
+
+    @staticmethod
+    def _clean_issue_summary(body: str) -> str:
+        """Strip CodeRabbit prefixes from a comment body for concise DB summary storage."""
+        text = str(body or "").strip()
+        text = re.sub(r"^📄[^\n]+\n+", "", text)
+        text = re.sub(r"^[❓🐰]\s*\*\*CodeRabbit\s*\[[^\]]+\]\*\*:\s*", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:200]
+
     def resolve_previous_review_threads(
         self,
         owner: str,
@@ -224,21 +247,40 @@ class GitHubClient:
         username: str,
         keep_review_id: Optional[int] = None,
         keep_comment_ids: Optional[Set[int]] = None,
-    ) -> int:
+        only_resolve_when_changed: bool = False,
+        files_changed_since_last_review: Optional[Set[str]] = None,
+        current_pr_files: Optional[Set[str]] = None,
+        return_details: bool = False,
+    ) -> Any:
         """Resolve older unresolved review threads authored by this account.
+
+        When ``only_resolve_when_changed`` is True, a prior bot issue thread is
+        only resolved on GitHub if it is not a legacy ``[QUESTION]`` thread, was
+        not re-flagged (``keep_comment_ids``), and code actually changed
+        (``isOutdated``, file in ``files_changed_since_last_review``, or file
+        removed from ``current_pr_files``). Unchanged threads with a human reply
+        matching ``_NO_CHANGE_ACK_RE`` are returned in ``db_resolved_threads``
+        while remaining open on GitHub.
 
         GitHub only exposes review-thread resolution through GraphQL. Failures are
         intentionally best-effort so comment cleanup cannot invalidate a review.
         """
+        empty_details = {
+            "resolved_count": 0,
+            "resolved_thread_ids": [],
+            "already_resolved_thread_ids": [],
+            "preserved_thread_ids": [],
+            "db_resolved_threads": [],
+        }
         if not username:
-            return 0
+            return empty_details if return_details else 0
 
         try:
             pr = self.get_pr(owner, repo, pr_number)
             pr_node_id = pr.get("node_id")
             if not pr_node_id:
                 logger.warning("Cannot resolve old review threads: PR node ID missing")
-                return 0
+                return empty_details if return_details else 0
 
             query = """query($id: ID!, $cursor: String) {
               node(id: $id) {
@@ -247,9 +289,15 @@ class GitHubClient:
                     nodes {
                       id
                       isResolved
+                      isOutdated
+                      path
+                      line
+                      originalLine
                       comments(first: 100) {
                         nodes {
                           databaseId
+                          body
+                          url
                           author { login }
                           pullRequestReview { databaseId }
                         }
@@ -268,6 +316,11 @@ class GitHubClient:
 
             cursor = None
             resolved = 0
+            resolved_thread_ids: List[str] = []
+            already_resolved_thread_ids: List[str] = []
+            preserved_thread_ids: List[str] = []
+            db_resolved_threads: List[Dict[str, Any]] = []
+
             while True:
                 result = self._request("POST", f"{GITHUB_API_BASE}/graphql", {
                     "query": query,
@@ -277,38 +330,124 @@ class GitHubClient:
                     raise RuntimeError(result["errors"])
                 threads = result["data"]["node"]["reviewThreads"]
                 for thread in threads.get("nodes", []):
-                    if thread.get("isResolved"):
-                        continue
+                    thread_id = str(thread.get("id") or "")
                     comments = thread.get("comments", {}).get("nodes", [])
-                    authored_by_user = any(
-                        (comment.get("author") or {}).get("login", "").lower() == username.lower()
-                        for comment in comments
-                    )
+                    bot_comments = [
+                        c for c in comments
+                        if (c.get("author") or {}).get("login", "").lower() == username.lower()
+                    ]
+                    if not bot_comments:
+                        continue
+
+                    if thread.get("isResolved"):
+                        if thread_id:
+                            already_resolved_thread_ids.append(thread_id)
+                        continue
+
                     includes_new_review = keep_review_id is not None and any(
                         (comment.get("pullRequestReview") or {}).get("databaseId") == keep_review_id
                         for comment in comments
                     )
+                    if includes_new_review:
+                        continue
+
+                    if only_resolve_when_changed and any(
+                        self._is_question_comment_body(bc.get("body") or "")
+                        for bc in bot_comments
+                    ):
+                        # Leave legacy unresolved [QUESTION] threads untouched on GitHub
+                        continue
+
                     includes_preserved_comment = bool(keep_comment_ids) and any(
                         comment.get("databaseId") in keep_comment_ids
                         for comment in comments
                     )
-                    if authored_by_user and not includes_new_review and not includes_preserved_comment:
+                    if includes_preserved_comment:
+                        if thread_id:
+                            preserved_thread_ids.append(thread_id)
+                        continue
+
+                    if not only_resolve_when_changed:
+                        code_changed = True
+                    else:
+                        norm_path = (
+                            str(thread.get("path") or "")
+                            .strip()
+                            .removeprefix("./")
+                            .removeprefix("@")
+                            .lstrip("/")
+                            .lower()
+                        )
+                        is_outdated = bool(thread.get("isOutdated", False))
+                        file_modified = bool(
+                            files_changed_since_last_review is not None
+                            and norm_path
+                            and norm_path in files_changed_since_last_review
+                        )
+                        file_removed = bool(
+                            current_pr_files is not None
+                            and norm_path
+                            and norm_path not in current_pr_files
+                        )
+                        code_changed = is_outdated or file_modified or file_removed
+
+                    if code_changed:
                         resolved_result = self._request("POST", f"{GITHUB_API_BASE}/graphql", {
                             "query": mutation,
-                            "variables": {"threadId": thread["id"]},
+                            "variables": {"threadId": thread_id},
                         })
                         if resolved_result.get("errors"):
-                            logger.warning("Could not resolve review thread %s: %s", thread["id"], resolved_result["errors"])
+                            logger.warning("Could not resolve review thread %s: %s", thread_id, resolved_result["errors"])
                         else:
                             resolved += 1
+                            if thread_id:
+                                resolved_thread_ids.append(thread_id)
+                    else:
+                        human_comments = [
+                            c for c in comments
+                            if (c.get("author") or {}).get("login", "").lower() != username.lower()
+                        ]
+                        matched_reply = None
+                        matched_phrase = ""
+                        for hc in reversed(human_comments):
+                            hc_body = str(hc.get("body") or "")
+                            m = self._NO_CHANGE_ACK_RE.search(hc_body)
+                            if m:
+                                matched_reply = hc
+                                matched_phrase = m.group(0)
+                                break
+                        if matched_reply is not None and thread_id:
+                            root_bot = bot_comments[0]
+                            db_resolved_threads.append({
+                                "thread_id": thread_id,
+                                "comment_id": root_bot.get("databaseId"),
+                                "file_path": str(thread.get("path") or ""),
+                                "line": thread.get("line") or thread.get("originalLine"),
+                                "comment_url": str(root_bot.get("url") or ""),
+                                "issue_summary": self._clean_issue_summary(root_bot.get("body") or ""),
+                                "resolution_status": "resolved_in_db",
+                                "reason": matched_phrase,
+                                "human_reply_author": str((matched_reply.get("author") or {}).get("login") or ""),
+                                "human_reply_body": str(matched_reply.get("body") or "").strip()[:300],
+                                "github_resolved": False,
+                            })
                 page_info = threads.get("pageInfo", {})
                 if not page_info.get("hasNextPage"):
                     break
                 cursor = page_info.get("endCursor")
+
+            if return_details:
+                return {
+                    "resolved_count": resolved,
+                    "resolved_thread_ids": resolved_thread_ids,
+                    "already_resolved_thread_ids": already_resolved_thread_ids,
+                    "preserved_thread_ids": preserved_thread_ids,
+                    "db_resolved_threads": db_resolved_threads,
+                }
             return resolved
         except Exception as e:
             logger.warning("Could not resolve previous review threads on %s/%s PR #%s: %s", owner, repo, pr_number, e)
-            return 0
+            return empty_details if return_details else 0
 
     def minimize_previous_reviews(
         self,

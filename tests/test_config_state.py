@@ -419,6 +419,55 @@ class TestConfigAndStateManager(unittest.TestCase):
         self.assertEqual(metrics["avg_duration_seconds"], 20.0)
         self.assertTrue(metrics["last_reviewed_at"])
 
+    def test_pr_thread_resolutions_crud(self):
+        sm = StateManager(state_path=self.state_path)
+        pr_key = "owner/repo#99"
+        sm.upsert_pr_thread_resolutions(pr_key, [
+            {
+                "thread_id": "T1",
+                "comment_id": 1001,
+                "file_path": "src/a.py",
+                "line": 12,
+                "comment_url": "https://github.com/owner/repo/pull/99#discussion_r1001",
+                "issue_summary": "Null check",
+                "resolution_status": "resolved_in_db",
+                "reason": "no changes",
+                "human_reply_author": "dev",
+                "human_reply_body": "No changes needed.",
+                "github_resolved": False,
+            },
+            {
+                "thread_id": "T2",
+                "comment_id": 1002,
+                "file_path": "src/b.py",
+                "line": 24,
+                "comment_url": "https://github.com/owner/repo/pull/99#discussion_r1002",
+                "issue_summary": "Unused var",
+                "resolution_status": "resolved_in_db",
+                "reason": "intentional",
+                "human_reply_author": "dev",
+                "human_reply_body": "Intentional for future hook.",
+                "github_resolved": False,
+            },
+        ])
+
+        open_rows = sm.get_pr_thread_resolutions(pr_key, include_github_resolved=False)
+        self.assertEqual(len(open_rows), 2)
+        self.assertEqual({r["thread_id"] for r in open_rows}, {"T1", "T2"})
+
+        sm.mark_pr_threads_github_resolved(pr_key, {"T1"})
+        open_rows = sm.get_pr_thread_resolutions(pr_key, include_github_resolved=False)
+        self.assertEqual([r["thread_id"] for r in open_rows], ["T2"])
+
+        all_rows = sm.get_pr_thread_resolutions(pr_key, include_github_resolved=True)
+        self.assertEqual(len(all_rows), 2)
+        t1 = next(r for r in all_rows if r["thread_id"] == "T1")
+        self.assertTrue(t1["github_resolved"])
+        self.assertEqual(t1["resolution_status"], "resolved_on_github")
+
+        sm.remove_pr_thread_resolutions(pr_key, {"T2"})
+        self.assertEqual(sm.get_pr_thread_resolutions(pr_key, include_github_resolved=False), [])
+
 if __name__ == "__main__":
     unittest.main()
 

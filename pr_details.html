@@ -667,6 +667,15 @@
                     </div>
                 </div>
 
+                <!-- DB-Resolved Threads (Open on GitHub) -->
+                <div id="db-resolved-section" style="display: none;">
+                    <div class="section-heading">
+                        <span>Resolved in DB (Open on GitHub)</span>
+                        <span id="db-resolved-count-badge" class="badge badge-green">0 threads</span>
+                    </div>
+                    <div id="db-resolved-container" class="findings-list" style="margin-top: 0.75rem;"></div>
+                </div>
+
                 <!-- Complete Raw Execution Logs (stdout / stderr) -->
                 <div>
                     <div class="section-heading">
@@ -831,6 +840,57 @@
 
             // Render current selected run details
             renderSelectedRun();
+
+            // Render DB-resolved threads (still open on GitHub)
+            renderDbResolvedThreads((currentPrData && currentPrData.db_resolved_threads) || []);
+        }
+
+        function renderDbResolvedThreads(threads) {
+            const section = document.getElementById('db-resolved-section');
+            const container = document.getElementById('db-resolved-container');
+            const badge = document.getElementById('db-resolved-count-badge');
+            if (!section || !container || !badge) return;
+
+            if (!Array.isArray(threads) || threads.length === 0) {
+                section.style.display = 'none';
+                container.innerHTML = '';
+                return;
+            }
+
+            section.style.display = 'block';
+            badge.textContent = `${threads.length} thread${threads.length === 1 ? '' : 's'}`;
+            container.innerHTML = threads.map(t => {
+                const filePath = escapeHtml(t.file_path || 'unknown');
+                const lineSuffix = t.line ? `:${escapeHtml(t.line)}` : '';
+                const summary = escapeHtml(t.issue_summary || 'Prior bot review comment');
+                const author = escapeHtml(t.human_reply_author || 'reviewer');
+                const replyBody = escapeHtml(t.human_reply_body || '');
+                const reason = escapeHtml(t.reason || 'no changes');
+                const rawUrl = String(t.comment_url || '');
+                const safeUrl = (rawUrl.startsWith('https://') || rawUrl.startsWith('http://')) ? escapeHtml(rawUrl) : '';
+                const linkHtml = safeUrl
+                    ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="font-size: 0.78rem; color: var(--blue); text-decoration: none;">View on GitHub ↗</a>`
+                    : '';
+
+                return `
+                    <div class="finding-card">
+                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                            <div style="display: flex; align-items: center; gap: 0.5rem;">
+                                <span class="badge badge-green">Resolved in DB (open on GitHub)</span>
+                                <span class="badge badge-gray">Matched: ${reason}</span>
+                            </div>
+                            <div style="display: flex; align-items: center; gap: 0.75rem;">
+                                <code style="font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; color: #94a3b8;">${filePath}${lineSuffix}</code>
+                                ${linkHtml}
+                            </div>
+                        </div>
+                        <div style="font-size: 0.86rem; color: #e2e8f0; line-height: 1.45;">${summary}</div>
+                        <div style="font-size: 0.8rem; color: var(--text-muted); background: rgba(15, 23, 42, 0.5); padding: 0.5rem 0.75rem; border-radius: 6px; border-left: 2px solid var(--green);">
+                            <strong>@${author}</strong>: "${replyBody}"
+                        </div>
+                    </div>
+                `;
+            }).join('');
         }
 
         function getBotReviewStatus(pr, status, logs = []) {

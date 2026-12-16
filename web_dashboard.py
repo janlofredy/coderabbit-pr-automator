@@ -665,12 +665,19 @@ class DashboardBackend:
             except Exception as e:
                 logger.debug("Could not live-fetch mergeable status for PR #%s: %s", target_pr.get("number"), e)
 
+        db_resolved_threads = []
+        if hasattr(self.state_manager, "get_pr_thread_resolutions"):
+            db_resolved_threads = self.state_manager.get_pr_thread_resolutions(
+                pr_key, include_github_resolved=False
+            )
+
         return {
             "pr": target_pr,
             "status": pr_status,
             "logs": logs,
             "total_logs": len(logs),
-            "latest_log": logs[0] if logs else None
+            "latest_log": logs[0] if logs else None,
+            "db_resolved_threads": db_resolved_threads,
         }
 
     def get_daily_summary(self, hours: int = 24, bypass_cache: bool = False) -> Dict[str, Any]:

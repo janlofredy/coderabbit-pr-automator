@@ -23,5 +23,6 @@ reviews:
     Focus on verified bugs, security concerns, performance issues, and missing
     error handling on critical paths. Skip stylistic nitpicks, naming
     preferences, and minor cleanup suggestions. Only report issues you can
-    verify from the diff and repository context—avoid speculative
-    Question/Check prompts when behavior may already be enforced elsewhere.
+    verify from the diff and repository context—do not emit Question/Check
+    prompts or speculative questions when behavior may already be enforced
+    elsewhere.

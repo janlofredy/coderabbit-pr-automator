@@ -1273,6 +1273,11 @@ class AutoReviewEngine:
 
         # Check line offsets against diff
         valid_lines_by_file = self.get_valid_diff_lines(workdir, base_ref, pr_number)
+        current_pr_files: Set[str] = {
+            p.strip().removeprefix("./").removeprefix("@").lstrip("/").lower()
+            for p in valid_lines_by_file.keys()
+            if p
+        }
         line_comments = []
         findings_without_file = 0
         findings_without_changed_lines = 0
@@ -1285,10 +1290,34 @@ class AutoReviewEngine:
         preserved_issue_comment_ids: Set[int] = set()
         repeated_issues: List[Dict[str, Any]] = []
         prior_entries: List[Dict[str, Any]] = []
-        prior_question_files: Set[str] = set()
         files_changed_since_last_review: Optional[Set[str]] = None
 
-        if normalized_findings:
+        try:
+            prev_logs = self.state_manager.get_pr_logs(pr_key)
+            prev_reviewed_sha = ""
+            for log_entry in prev_logs:
+                if (
+                    isinstance(log_entry, dict)
+                    and log_entry.get("status") == "COMPLETED"
+                    and log_entry.get("head_sha")
+                ):
+                    prev_reviewed_sha = str(log_entry["head_sha"])
+                    break
+            if prev_reviewed_sha:
+                if prev_reviewed_sha == head_sha:
+                    files_changed_since_last_review = set()
+                else:
+                    files_changed_since_last_review = self.get_files_changed_since_sha(
+                        workdir, prev_reviewed_sha, pr_number
+                    )
+        except Exception as e:
+            logger.debug("Could not check changed files since last review on %s: %s", pr_key, e)
+
+        has_non_question_findings = any(
+            not (f.get("is_question") or str(f.get("severity", "")).upper() == "QUESTION")
+            for f in normalized_findings
+        )
+        if has_non_question_findings:
             try:
                 prior_comments = self.github_client.get_review_comments_for_pr(owner, repo_name, pr_number)
                 if isinstance(prior_comments, list):
@@ -1316,33 +1345,11 @@ class AutoReviewEngine:
                             "is_question": is_prior_q,
                             "clean_lower": clean_text.lower(),
                             "tokens": self.extract_dedupe_tokens(clean_text),
-                            "q_fingerprint": self.normalize_question_fingerprint(norm_path, body) if is_prior_q else None,
+                            "q_fingerprint": None,
                         }
                         prior_entries.append(entry)
-                        if is_prior_q and norm_path:
-                            prior_question_files.add(norm_path)
             except Exception as e:
                 logger.warning("Could not fetch prior review comments for deduplication on %s: %s", pr_key, e)
-
-            if any(f.get("is_question") or str(f.get("severity", "")).upper() == "QUESTION" for f in normalized_findings):
-                try:
-                    prev_logs = self.state_manager.get_pr_logs(pr_key)
-                    prev_reviewed_sha = ""
-                    for log_entry in prev_logs:
-                        if (
-                            isinstance(log_entry, dict)
-                            and log_entry.get("status") == "COMPLETED"
-                            and log_entry.get("head_sha")
-                            and log_entry.get("head_sha") != head_sha
-                        ):
-                            prev_reviewed_sha = str(log_entry["head_sha"])
-                            break
-                    if prev_reviewed_sha:
-                        files_changed_since_last_review = self.get_files_changed_since_sha(
-                            workdir, prev_reviewed_sha, pr_number
-                        )
-                except Exception as e:
-                    logger.debug("Could not check unchanged files since last review on %s: %s", pr_key, e)
 
         for f in normalized_findings:
             file_path = f.get("file") or f.get("path") or f.get("fileName") or ""
@@ -1358,6 +1365,8 @@ class AutoReviewEngine:
 
             if is_question:
                 question_count += 1
+                # Suppress Question findings from GitHub comments/summaries while keeping them in local logs/reports
+                continue
             elif severity in ("CRITICAL", "MAJOR", "ERROR"):
                 critical_major_count += 1
             elif severity not in ("INFO", "HINT", "NOTE", "TIP"):
@@ -1400,44 +1409,28 @@ class AutoReviewEngine:
                 line_less_findings += 1
 
             clean_msg = self.extract_finding_body_text(msg)
-            if is_question:
-                matched_prior = self.find_matching_prior_comment(
-                    file_path, candidate_line, msg, True, prior_entries
-                )
-                unchanged_file_repeat = (
-                    files_changed_since_last_review is not None
-                    and norm_file not in files_changed_since_last_review
-                    and norm_file in prior_question_files
-                )
-                if matched_prior is not None or unchanged_file_repeat:
-                    duplicate_questions_skipped += 1
-                    continue
-            else:
-                matched_prior = self.find_matching_prior_comment(
-                    file_path, candidate_line, msg, False, prior_entries
-                )
-                if matched_prior is not None:
-                    duplicate_issues_skipped += 1
-                    prior_id = matched_prior.get("id")
-                    if prior_id:
-                        try:
-                            preserved_issue_comment_ids.add(int(prior_id))
-                        except (TypeError, ValueError):
-                            pass
-                    short_desc = clean_msg[:140] + ("..." if len(clean_msg) > 140 else "")
-                    repeated_issues.append({
-                        "file": file_path,
-                        "line": candidate_line,
-                        "severity": severity,
-                        "summary": short_desc,
-                        "prior_url": matched_prior.get("html_url") or "",
-                    })
-                    continue
+            matched_prior = self.find_matching_prior_comment(
+                file_path, candidate_line, msg, False, prior_entries
+            )
+            if matched_prior is not None:
+                duplicate_issues_skipped += 1
+                prior_id = matched_prior.get("id")
+                if prior_id:
+                    try:
+                        preserved_issue_comment_ids.add(int(prior_id))
+                    except (TypeError, ValueError):
+                        pass
+                short_desc = clean_msg[:140] + ("..." if len(clean_msg) > 140 else "")
+                repeated_issues.append({
+                    "file": file_path,
+                    "line": candidate_line,
+                    "severity": severity,
+                    "summary": short_desc,
+                    "prior_url": matched_prior.get("html_url") or "",
+                })
+                continue
 
-            if is_question:
-                comment_body = f"❓ **CodeRabbit [QUESTION]**: {msg}"
-            else:
-                comment_body = f"🐰 **CodeRabbit [{severity}]**: {msg}"
+            comment_body = f"🐰 **CodeRabbit [{severity}]**: {msg}"
             if not has_reported_line:
                 comment_body = (
                     "📄 File-level finding; anchored to the first changed line because "
@@ -1460,13 +1453,11 @@ class AutoReviewEngine:
                 "html_url": "",
                 "norm_file": norm_file,
                 "line": candidate_line,
-                "is_question": is_question,
+                "is_question": False,
                 "clean_lower": clean_msg.lower(),
                 "tokens": self.extract_dedupe_tokens(clean_msg),
-                "q_fingerprint": self.normalize_question_fingerprint(norm_file, msg) if is_question else None,
+                "q_fingerprint": None,
             })
-            if is_question and norm_file:
-                prior_question_files.add(norm_file)
 
         logger.info(
             "Mapped %d of %d CodeRabbit findings to inline comments on %s (line-less=%d, missing-file=%d, no-changed-lines=%d, duplicate-questions-skipped=%d, duplicate-issues-skipped=%d)",
@@ -1511,8 +1502,8 @@ class AutoReviewEngine:
             review_outcome
         )
 
-        # Build GitHub review body
-        dup_note = f" ({duplicate_questions_skipped} duplicate skipped)" if duplicate_questions_skipped > 0 else ""
+        # Build GitHub review body (exclude Question findings from GitHub summary)
+        non_question_total = max(0, len(normalized_findings) - question_count)
         dup_issues_line = (
             f"\n- **Duplicate Issue Comments Suppressed**: {duplicate_issues_skipped}"
             if duplicate_issues_skipped > 0
@@ -1535,9 +1526,8 @@ class AutoReviewEngine:
 - **Review Outcome**: `{review_outcome}`
 - **Files Modified**: {file_count}
 - **Critical / Major Issues**: {critical_major_count}
-- **Minor / Warning Issues**: {minor_count}
-- **Questions (Non-blocking)**: {question_count}{dup_note}{dup_issues_line}
-- **Total Findings**: {len(normalized_findings)}
+- **Minor / Warning Issues**: {minor_count}{dup_issues_line}
+- **Total Findings**: {non_question_total}
 
 {summary_text}{still_open_section}
 """
@@ -1574,25 +1564,38 @@ class AutoReviewEngine:
                     comments=line_comments if line_comments else None
                 )
                 logger.info("Submitted %s review on %s (PR #%s) using account '%s'", event, full_name, pr_number, account_name)
-                if preserved_issue_comment_ids:
-                    resolved_count = self.github_client.resolve_previous_review_threads(
-                        owner,
-                        repo_name,
-                        pr_number,
-                        auth_user or "",
-                        keep_review_id=submitted_review.get("id"),
-                        keep_comment_ids=preserved_issue_comment_ids,
+                resolution_result = self.github_client.resolve_previous_review_threads(
+                    owner,
+                    repo_name,
+                    pr_number,
+                    auth_user or "",
+                    keep_review_id=submitted_review.get("id"),
+                    keep_comment_ids=preserved_issue_comment_ids if preserved_issue_comment_ids else None,
+                    only_resolve_when_changed=True,
+                    files_changed_since_last_review=files_changed_since_last_review,
+                    current_pr_files=current_pr_files,
+                    return_details=True,
+                )
+                db_resolved_threads: List[Dict[str, Any]] = []
+                if isinstance(resolution_result, dict):
+                    resolved_count = int(resolution_result.get("resolved_count", 0))
+                    db_resolved_threads = resolution_result.get("db_resolved_threads") or []
+                    gh_resolved_ids = set(resolution_result.get("resolved_thread_ids") or []) | set(
+                        resolution_result.get("already_resolved_thread_ids") or []
                     )
+                    preserved_thread_ids = set(resolution_result.get("preserved_thread_ids") or [])
+                    if db_resolved_threads and hasattr(self.state_manager, "upsert_pr_thread_resolutions"):
+                        self.state_manager.upsert_pr_thread_resolutions(pr_key, db_resolved_threads)
+                    if gh_resolved_ids and hasattr(self.state_manager, "mark_pr_threads_github_resolved"):
+                        self.state_manager.mark_pr_threads_github_resolved(pr_key, gh_resolved_ids)
+                    if preserved_thread_ids and hasattr(self.state_manager, "remove_pr_thread_resolutions"):
+                        self.state_manager.remove_pr_thread_resolutions(pr_key, preserved_thread_ids)
                 else:
-                    resolved_count = self.github_client.resolve_previous_review_threads(
-                        owner,
-                        repo_name,
-                        pr_number,
-                        auth_user or "",
-                        keep_review_id=submitted_review.get("id"),
-                    )
+                    resolved_count = int(resolution_result or 0)
                 if resolved_count:
                     logger.info("Resolved %d previous review thread(s) by %s on %s PR #%s", resolved_count, auth_user, full_name, pr_number)
+                if db_resolved_threads:
+                    logger.info("Tagged %d unchanged review thread(s) as resolved in DB on %s PR #%s", len(db_resolved_threads), full_name, pr_number)
                 minimized_count = self.github_client.minimize_previous_reviews(
                     owner,
                     repo_name,
@@ -1634,14 +1637,13 @@ class AutoReviewEngine:
             self.github_client.create_or_update_comment(owner, repo_name, pr_number, failure_comment, comment_id)
             return status_data
 
-        # Update bot status comment to Completed
-        question_suffix = f", {question_count} question(s)" if question_count > 0 else ""
+        # Update bot status comment to Completed (exclude Question count from GitHub)
         completed_comment = f"""## 🐰 CodeRabbit Review Completed
 ---
 
 - **Target Base Branch**: `{base_ref}`
 - **Head Branch**: `{head_ref}` (`{head_sha[:8]}`)
-- **Status**: {review_outcome} ({critical_major_count} critical/major, {minor_count} minor findings{question_suffix})
+- **Status**: {review_outcome} ({critical_major_count} critical/major, {minor_count} minor findings)
 
 Review complete. Detailed findings submitted directly to this pull request.
 """
@@ -1664,6 +1666,7 @@ Review complete. Detailed findings submitted directly to this pull request.
             "question_count": question_count,
             "duplicate_questions_skipped": duplicate_questions_skipped,
             "duplicate_issues_skipped": duplicate_issues_skipped,
+            "db_resolved_threads_count": len(db_resolved_threads),
             "report_file": report_file,
             "head_sha": head_sha,
             "title": pr.get("title", ""),
@@ -1685,6 +1688,7 @@ Review complete. Detailed findings submitted directly to this pull request.
             "question_count": question_count,
             "duplicate_questions_skipped": duplicate_questions_skipped,
             "duplicate_issues_skipped": duplicate_issues_skipped,
+            "db_resolved_threads_count": len(db_resolved_threads),
             "report_file": report_file,
             "head_sha": head_sha,
             "base_ref": base_ref,

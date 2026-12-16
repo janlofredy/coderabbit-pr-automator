@@ -23,5 +23,5 @@ reviews:
     Be thorough and strict on verified bugs, security concerns, performance
     issues, missing error handling, type safety issues, dead code, duplicated
     logic, and naming inconsistencies. Only report issues you can verify from
-    the diff and repository context—avoid speculative Question/Check prompts
-    when behavior may already be enforced elsewhere.
+    the diff and repository context—do not emit Question/Check prompts or
+    speculative questions when behavior may already be enforced elsewhere.

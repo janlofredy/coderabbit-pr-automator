@@ -232,6 +232,26 @@ class StateManager:
 
                 CREATE INDEX IF NOT EXISTS idx_pr_cache_repo
                     ON pr_cache(repo);
+
+                CREATE TABLE IF NOT EXISTS pr_thread_resolutions (
+                    pr_key TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    comment_id INTEGER,
+                    file_path TEXT NOT NULL DEFAULT '',
+                    line INTEGER,
+                    comment_url TEXT NOT NULL DEFAULT '',
+                    issue_summary TEXT NOT NULL DEFAULT '',
+                    resolution_status TEXT NOT NULL DEFAULT 'resolved_in_db',
+                    reason TEXT NOT NULL DEFAULT '',
+                    human_reply_author TEXT NOT NULL DEFAULT '',
+                    human_reply_body TEXT NOT NULL DEFAULT '',
+                    github_resolved INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (pr_key, thread_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_pr_thread_resolutions_pr_key
+                    ON pr_thread_resolutions(pr_key, github_resolved);
                 """
             )
 
@@ -2054,3 +2074,126 @@ class StateManager:
                 "account_rate_limits": account_rate_limits,
                 "account_metrics": account_metrics,
             }
+
+    def upsert_pr_thread_resolutions(self, pr_key: str, threads: List[Dict[str, Any]]) -> None:
+        """Insert or update DB-tagged thread resolutions for a PR."""
+        if not pr_key or not threads:
+            return
+        now_iso = now_app_tz().isoformat()
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                for t in threads:
+                    if not isinstance(t, dict) or not t.get("thread_id"):
+                        continue
+                    conn.execute(
+                        """
+                        INSERT INTO pr_thread_resolutions (
+                            pr_key, thread_id, comment_id, file_path, line,
+                            comment_url, issue_summary, resolution_status, reason,
+                            human_reply_author, human_reply_body, github_resolved, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(pr_key, thread_id) DO UPDATE SET
+                            comment_id = excluded.comment_id,
+                            file_path = excluded.file_path,
+                            line = excluded.line,
+                            comment_url = excluded.comment_url,
+                            issue_summary = excluded.issue_summary,
+                            resolution_status = excluded.resolution_status,
+                            reason = excluded.reason,
+                            human_reply_author = excluded.human_reply_author,
+                            human_reply_body = excluded.human_reply_body,
+                            github_resolved = excluded.github_resolved,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            pr_key,
+                            str(t["thread_id"]),
+                            t.get("comment_id"),
+                            str(t.get("file_path") or ""),
+                            t.get("line"),
+                            str(t.get("comment_url") or ""),
+                            str(t.get("issue_summary") or ""),
+                            str(t.get("resolution_status") or "resolved_in_db"),
+                            str(t.get("reason") or ""),
+                            str(t.get("human_reply_author") or ""),
+                            str(t.get("human_reply_body") or ""),
+                            1 if t.get("github_resolved") else 0,
+                            now_iso,
+                        ),
+                    )
+            self._bump_version()
+
+    def mark_pr_threads_github_resolved(self, pr_key: str, thread_ids: Set[str]) -> None:
+        """Mark previously tracked PR threads as resolved on GitHub."""
+        if not pr_key or not thread_ids:
+            return
+        now_iso = now_app_tz().isoformat()
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                for tid in thread_ids:
+                    if not tid:
+                        continue
+                    conn.execute(
+                        """
+                        UPDATE pr_thread_resolutions
+                        SET github_resolved = 1,
+                            resolution_status = 'resolved_on_github',
+                            updated_at = ?
+                        WHERE pr_key = ? AND thread_id = ?
+                        """,
+                        (now_iso, pr_key, str(tid)),
+                    )
+            self._bump_version()
+
+    def remove_pr_thread_resolutions(self, pr_key: str, thread_ids: Set[str]) -> None:
+        """Remove DB-resolved tags for threads that were re-flagged on a subsequent review."""
+        if not pr_key or not thread_ids:
+            return
+        with self._lock:
+            conn = self._get_conn()
+            with conn:
+                for tid in thread_ids:
+                    if not tid:
+                        continue
+                    conn.execute(
+                        "DELETE FROM pr_thread_resolutions WHERE pr_key = ? AND thread_id = ?",
+                        (pr_key, str(tid)),
+                    )
+            self._bump_version()
+
+    def get_pr_thread_resolutions(self, pr_key: str, include_github_resolved: bool = False) -> List[Dict[str, Any]]:
+        """Return DB-tracked thread resolutions for a PR ordered by updated_at DESC."""
+        if not pr_key:
+            return []
+        with self._lock:
+            conn = self._get_conn()
+            if include_github_resolved:
+                rows = conn.execute(
+                    "SELECT * FROM pr_thread_resolutions WHERE pr_key = ? ORDER BY updated_at DESC",
+                    (pr_key,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM pr_thread_resolutions WHERE pr_key = ? AND github_resolved = 0 ORDER BY updated_at DESC",
+                    (pr_key,),
+                ).fetchall()
+            return [
+                {
+                    "pr_key": row["pr_key"],
+                    "thread_id": row["thread_id"],
+                    "comment_id": row["comment_id"],
+                    "file_path": row["file_path"],
+                    "line": row["line"],
+                    "comment_url": row["comment_url"],
+                    "issue_summary": row["issue_summary"],
+                    "resolution_status": row["resolution_status"],
+                    "reason": row["reason"],
+                    "human_reply_author": row["human_reply_author"],
+                    "human_reply_body": row["human_reply_body"],
+                    "github_resolved": bool(row["github_resolved"]),
+                    "updated_at": row["updated_at"],
+                }
+                for row in rows
+            ]

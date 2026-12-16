@@ -2057,6 +2057,36 @@ class TestDashboardBackend(unittest.TestCase):
         numbers = [p["number"] for p in status["pull_requests"]]
         self.assertEqual(numbers, [402, 401])
 
+    def test_get_pr_details_includes_db_resolved_threads(self):
+        pr_key = "owner/repo#501"
+        self.backend.state_manager.record_pr_status(pr_key, {
+            "pr_key": pr_key,
+            "status": "COMPLETED",
+            "title": "PR with DB-resolved thread",
+            "mergeable_state": "clean",
+        })
+        self.backend.state_manager.upsert_pr_thread_resolutions(pr_key, [
+            {
+                "thread_id": "THREAD_501",
+                "comment_id": 5010,
+                "file_path": "app/handler.py",
+                "line": 45,
+                "comment_url": "https://github.com/owner/repo/pull/501#discussion_r5010",
+                "issue_summary": "Validate payload",
+                "resolution_status": "resolved_in_db",
+                "reason": "no changes",
+                "human_reply_author": "jan",
+                "human_reply_body": "No changes made, validated by middleware.",
+                "github_resolved": False,
+            }
+        ])
+        details = self.backend.get_pr_details(pr_key)
+        self.assertIsNotNone(details)
+        self.assertIn("db_resolved_threads", details)
+        self.assertEqual(len(details["db_resolved_threads"]), 1)
+        self.assertEqual(details["db_resolved_threads"][0]["thread_id"], "THREAD_501")
+        self.assertEqual(details["db_resolved_threads"][0]["resolution_status"], "resolved_in_db")
+
 if __name__ == "__main__":
     unittest.main()
 
